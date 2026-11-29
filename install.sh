@@ -6,7 +6,7 @@ die() { printf '@Money_066: %s\n' "$*" >&2; exit 1; }
 help_text() {
 cat <<'HELP'
 @Money_066 | sing-box 协议安装器（Debian / Ubuntu，amd64 / arm64）
-  bash install.sh                 安装并打开交互菜单
+  bash install.sh                 首次自动配置 Hysteria2：检测公网 IP、选取空闲 UDP 端口、显示链接
   bash install.sh --install-only  只安装管理工具，不添加节点
   bash install.sh --no-bbr        跳过首次安装的 TCP BBR 自动设置；可与 --install-only 同用
   bash install.sh --list          只查看可选协议（Python 3.8+；不安装、不联网）
@@ -15,12 +15,12 @@ cat <<'HELP'
 sing-box 名称空闲时也可作为管理命令；实际内核固定在 /opt/money066/sing-box。
 HELP
 }
-mode=menu; no_bbr=0
+mode=auto; no_bbr=0
 for arg in "$@"; do
     case "$arg" in
         --help|-h) help_text; exit 0;;
-        --list) [[ $mode == menu ]] || die '安装与仅查看选项不能组合'; mode=list;;
-        --install-only) [[ $mode == menu ]] || die '重复或冲突的安装选项'; mode=install;;
+        --list) [[ $mode == auto ]] || die '安装与仅查看选项不能组合'; mode=list;;
+        --install-only) [[ $mode == auto ]] || die '重复或冲突的安装选项'; mode=install;;
         --no-bbr) no_bbr=1;;
         *) die "未知选项：$arg";;
     esac
@@ -397,7 +397,10 @@ def share(proto, host, port, auth, server_in, client_out, leaf_fingerprint):
     if name in ("hy2", "hysteria2"):
         if not password or not pin:
             return ""
-        q = {"sni": sni, "insecure": "1", "pinSHA256": pin}
+        q = {"sni": sni}
+        if alpn:
+            q["alpn"] = ",".join(alpn)
+        q.update(insecure="1", allowInsecure="1", pinSHA256=pin.upper())
         obfs = out.get("obfs") or {}
         if obfs:
             if not obfs.get("password") or obfs.get("type") not in ("salamander", "gecko"):
@@ -453,6 +456,7 @@ def share(proto, host, port, auth, server_in, client_out, leaf_fingerprint):
 MONEY066_EMBEDDED_MODULE_2
 cat >"$STAGE/render.py" <<'MONEY066_EMBEDDED_MODULE_3'
 """@Money_066 | render one systemd-managed proxy node. No network I/O."""
+import base64
 import hashlib
 import ipaddress
 import json
@@ -482,14 +486,23 @@ def _json(path, doc):
     _file(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
 
-def _run(argv):
+def _run(argv, stdin=None):
     # Never pass passwords on the OS command line or log tool output.
-    p = subprocess.run([str(v) for v in argv], stdout=subprocess.PIPE,
+    p = subprocess.run([str(v) for v in argv], input=stdin, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, check=False)
     if p.returncode:
         raise RuntimeError("%s %s 执行失败（退出码 %d）" %
                            (Path(str(argv[0])).name, argv[1], p.returncode))
     return p.stdout
+
+
+def spki_pin(cert_path):
+    """Base64 SHA-256 of the certificate's DER SubjectPublicKeyInfo (not the whole certificate)."""
+    pub = _run(["openssl", "x509", "-in", cert_path, "-noout", "-pubkey"])
+    der = _run(["openssl", "pkey", "-pubin", "-outform", "DER"], stdin=pub)
+    if not der:
+        raise ValueError("证书公钥为空，未生成固定公钥配置")
+    return base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
 
 
 def _host(host):
@@ -620,6 +633,13 @@ def render(node_dir, proto, host, port, listen, backport, reality_name, core):
         _json(d / client_name, m)  # JSON is a YAML 1.2 subset; parsed by Mihomo.
     else:
         inp, out = build("vless-tls" if proto == "https" else proto, host, port, ca, auth)
+        if proto == "hysteria2":
+            # sing-box 1.13+ accepts SPKI pins instead of roots, not alongside them.
+            # This skips the CA chain, but a peer with the wrong key is rejected.
+            # The separate Hysteria share URI pins the *whole* leaf certificate.
+            key_pin = spki_pin(d / "server.pem")
+            del out["tls"]["certificate"]
+            out["tls"].update(insecure=True, certificate_public_key_sha256=[key_pin])
         if proto == "https":
             inp.update(type="http", users=[{"username": BRAND, "password": auth["password"]}])
             out.pop("uuid")
@@ -639,7 +659,10 @@ cat >"$STAGE/manage.py" <<'MONEY066_EMBEDDED_MODULE_4'
 """@Money_066 — console for independent, authenticated sing-box nodes."""
 import argparse
 import contextlib
+import errno
+import http.client
 import ipaddress
+import io
 import json
 import os
 import re
@@ -652,10 +675,11 @@ import tarfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+from urllib.request import getproxies, proxy_bypass
 
 from profiles import CHOICES
 from render import render
-from terminal_ui import DOCS, display_name, menu_number, node_card, paint, timestamp_log, title_line
+from terminal_ui import DOCS, display_name, menu_number, node_card, paint, read_share, timestamp_log, title_line
 
 BRAND = "@Money_066"
 ROOT = Path("/etc/money066")
@@ -712,7 +736,7 @@ def available(host, port, net):
             s=stack.enter_context(socket.socket(family, socket.SOCK_STREAM if transport=="tcp" else socket.SOCK_DGRAM))
             s.bind((host,port))
 
-def add(proto, host, port, reality=None, first_install=False):
+def add(proto, host, port, reality=None, first_install=False, *, _already_locked=False):
     import grp
     if proto not in CHOICES: raise ValueError("未知协议；用 protocols 查看")
     host=validate_host(host); port=int(port)
@@ -723,7 +747,7 @@ def add(proto, host, port, reality=None, first_install=False):
         reality=validate_host(reality)
         if ":" in reality or re.fullmatch(r"[0-9.]+",reality) or "." not in reality: raise ValueError("握手目标需使用域名")
     node=f"{proto}-{port}"; d=location(node,False); net=CHOICES[proto][1]
-    with lock():
+    with (contextlib.nullcontext() if _already_locked else lock()):
         if d.exists(): raise ValueError("同名节点已存在，原配置未变")
         reserved = [meta(p) for p in nodes()]
         for m in reserved:
@@ -773,6 +797,103 @@ def show(node,first_install=False):
     d=location(node); m=meta(d)
     node_card(d,m,first_install=first_install)
 
+def public_ip(value):
+    """Accept an actual public unicast IP literal; never accept hostnames/HTML."""
+    value = str(value).strip()
+    if "%" in value:
+        return None
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or
+            ip.is_link_local or ip.is_unspecified or (ip.version == 6 and ip.is_site_local)):
+        return None
+    return str(ip)
+
+def interface_public_ips():
+    try:
+        data = json.loads(subprocess.check_output(
+            ["ip", "-j", "address", "show", "up", "scope", "global"],
+            timeout=3, stderr=subprocess.DEVNULL, text=True))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+    ips = []
+    for dev in data:
+        for addr in dev.get("addr_info", []):
+            if any(addr.get(key) for key in ("tentative", "deprecated", "dadfailed", "temporary")):
+                continue
+            ip = public_ip(addr.get("local", ""))
+            if ip and ip not in ips:
+                ips.append(ip)
+    return ips
+
+def discover_public_ip():
+    override = os.environ.get("MONEY066_PUBLIC_IP")
+    if override is not None:
+        ip = public_ip(override)
+        if not ip:
+            raise ValueError("MONEY066_PUBLIC_IP 应为公网 IPv4 或 IPv6 地址，不含协议或端口。")
+        return ip
+    # sshd records client-IP, client-port, SERVER-IP, server-port in that order.
+    ssh = os.environ.get("SSH_CONNECTION", "").split()
+    if len(ssh) == 4:
+        ip = public_ip(ssh[2])
+        if ip:
+            return ip
+    ips = interface_public_ips()
+    if ips:
+        return next((ip for ip in ips if ":" not in ip), ips[0])
+    # For cloud NAT where only a private IP is bound, ask for the egress IP.
+    # A configured proxy's exit IP is not the server IP. Respect proxy policy
+    # by skipping discovery through that path, rather than bypassing the proxy.
+    proxies = getproxies()
+    for host, family in (("api.ipify.org", 4), ("api6.ipify.org", 6)):
+        if (proxies.get("https") or proxies.get("all")) and not proxy_bypass(host):
+            continue
+        conn = http.client.HTTPSConnection(host, timeout=4)
+        try:
+            conn.request("GET", "/", headers={"Accept": "text/plain"})
+            resp = conn.getresponse()
+            if resp.status == 200:
+                body = resp.read(65)
+                ip = public_ip(body.decode("ascii")) if len(body) <= 64 else None
+                if ip and ipaddress.ip_address(ip).version == family:
+                    return ip
+        except (OSError, http.client.HTTPException, UnicodeError):
+            pass
+        finally:
+            conn.close()
+    raise RuntimeError("未识别到公网 IP，未创建节点。请设置 MONEY066_PUBLIC_IP 为服务器实际入站公网 IP 后重试。")
+
+def auto_setup():
+    """Idempotent first install; no prompts, even on a TTY or on a rerun."""
+    with lock():
+        current = nodes()
+        if current:
+            hy2 = [d for d in current if meta(d)["proto"] == "hysteria2"]
+            if len(hy2) == 1:
+                print("已保留原有 Hysteria2 配置，端口和凭据未变。")
+                show(hy2[0].name)
+            else:
+                print("已有节点，本次未创建或更改配置。输入 sb info 查看。")
+            return
+        host = discover_public_ip()
+        for _ in range(64):
+            port = 20000 + secrets.randbelow(30000)
+            if (NODES / f"hysteria2-{port}").exists():
+                continue
+            # add checks the wildcard UDP socket before rendering any files.
+            try:
+                add("hysteria2", host, port, first_install=True, _already_locked=True)
+                return
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+        raise RuntimeError("未找到空闲的 UDP 端口（20000–49999），未创建节点。")
+
 def listing():
     entries=nodes()
     if not entries: print("暂无节点"); return
@@ -792,13 +913,29 @@ def remove(node,yes=False):
 def export(node):
     d=location(node); m=meta(d); target=d/"client-export.tar.gz"; tmp=d/".export.tmp"
     try:
+        _, pin, skip = read_share(d, m["proto"])
         with tarfile.open(tmp,"w:gz") as t:
             for n in (m["client"],"ca.pem","share.txt"):
                 if (d/n).is_file(): t.add(d/n,arcname=n,recursive=False)
+            if m["proto"] == "hysteria2":
+                c = json.loads((d / m["client"]).read_text(encoding="utf-8"))["outbounds"][0]
+                host = c["server"]
+                server = ("[" + host + "]" if ":" in host else host) + ":" + str(c["server_port"])
+                tls = {"sni": c["tls"].get("server_name") or host, "insecure": skip, "pinSHA256": pin}
+                if not skip:
+                    tls["ca"] = "ca.pem"
+                h = {"server": server, "auth": c["password"], "tls": tls, "socks5": {"listen": "127.0.0.1:17891"}}
+                body = (json.dumps(h, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                entry = tarfile.TarInfo("hysteria2.yaml"); entry.size=len(body); entry.mode=0o600
+                t.addfile(entry, io.BytesIO(body))
         tmp.chmod(0o600); tmp.replace(target)
     finally:
         if tmp.exists(): tmp.unlink()
     print("客户端压缩包（内含连接凭据）："+str(target))
+
+def print_url(node):
+    d = location(node)
+    print(read_share(d, meta(d)["proto"])[0])
 
 ALIASES={"hy":"hysteria2","hy2":"hysteria2","r":"vless-reality","reality":"vless-reality",
          "ss":"shadowsocks","ss2022":"shadowsocks-2022","socks":"socks5-tls","socks5":"socks5-tls",
@@ -949,8 +1086,8 @@ def change_port(node,newport):
 def bbr(action):
     cmd(sys.executable,LIB/"bbr.py",action)
 
-VERSION = "1.1.0"
-OPTIONS = ("添加配置","更改配置","查看配置","删除配置","运行管理","更新","卸载","帮助","其他","关于")
+VERSION = "1.2.0"
+OPTIONS = ("添加配置","更改配置","查看配置","删除配置","运行管理","更新","卸载","帮助","其他")
 
 def choose(labels, ask="请选择", main=False):
     for i, label in enumerate(labels,1):
@@ -1013,9 +1150,7 @@ def menu():
         n=choose(("查看 TCP BBR","开启 TCP BBR","恢复 BBR 原设置","导出客户端配置","查看分享链接"))
         if n in (1,2,3):bbr(("status","on","off")[n-1])
         elif n==4:export(pick())
-        elif n==5:print((location(pick())/"share.txt").read_text().strip())
-    elif op==10:
-        print(title_line(f"sing-box script v{VERSION}"));print("作者 (by):",BRAND);print("项目 (doc):",DOCS)
+        elif n==5:print_url(pick())
 
 def service(action,node):
     location(node); us=units(node)
@@ -1044,9 +1179,7 @@ def main():
     if act=="protocols": protocols(); return
     if act=="version":cmd(CORE,"version");return
     if os.geteuid()!=0: raise RuntimeError("请使用 sudo 或 root")
-    if act=="setup":
-        if nodes():menu()
-        else:add_dialog(first_install=True)
+    if act=="setup":auto_setup()
     elif act in (None,"menu"): menu()
     elif act=="list":listing()
     elif act=="add":
@@ -1058,7 +1191,7 @@ def main():
         if p and host and port:add(p,host,port,args.reality_name)
         else:add_dialog(p,host,port,args.reality_name)
     elif act=="info":show(pick(args.id))
-    elif act=="url":print((location(pick(args.id))/"share.txt").read_text().strip())
+    elif act=="url":print_url(pick(args.id))
     elif act=="export":export(pick(args.id))
     elif act=="del":remove(pick(args.id),args.yes)
     elif act=="status":
@@ -1308,6 +1441,7 @@ from urllib.parse import parse_qs, urlsplit
 
 BRAND = "@Money_066"
 DOCS = "https://github.com/china-Esc/money066#readme"
+TELEGRAM = "https://t.me/Money_066"
 _STYLE = {
     "value": "97;44",       # pale text on terminal blue, as in the reference
     "warning": "97;41", "share": "4;97;44",
@@ -1377,8 +1511,45 @@ def _cert_pin(d):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(file.read_text(encoding="ascii"))).hexdigest().upper()
 
 
+def hysteria_pin_details(uri, cert_pin):
+    """Read the actual share-link policy; legacy links need no allowInsecure alias."""
+    parts = urlsplit(uri)
+    if parts.scheme not in ("hy2", "hysteria2"):
+        raise ValueError("Hysteria2 分享链接的协议不匹配")
+    q = parse_qs(parts.query, keep_blank_values=True)
+    pins = q.get("pinSHA256", [])
+    if len(pins) != 1 or not re.fullmatch(r"(?:[a-fA-F0-9]{64}|(?:[a-fA-F0-9]{2}:){31}[a-fA-F0-9]{2})", pins[0]):
+        raise ValueError("Hysteria2 分享链接缺少有效的叶证书指纹，未输出链接")
+    if not cert_pin or pins[0].replace(":", "").upper() != cert_pin:
+        raise ValueError("Hysteria2 分享链接的指纹与服务器叶证书不一致，未输出链接")
+    def flag(key, default):
+        values = q.get(key)
+        if values is None:
+            return default
+        if len(values) != 1 or values[0].lower() not in ("1", "true", "0", "false"):
+            raise ValueError("Hysteria2 分享链接的 TLS 开关无效")
+        return values[0].lower() in ("1", "true")
+    skip = flag("insecure", False)
+    if flag("allowInsecure", skip) != skip:
+        raise ValueError("Hysteria2 分享链接的 TLS 开关不一致")
+    return skip
+
+
+def read_share(d, proto):
+    path = d / "share.txt"
+    if path.is_symlink():
+        raise ValueError("节点链接文件不是普通文件")
+    uri = path.read_text(encoding="utf-8").rstrip("\r\n")
+    if not uri or clean(uri) != uri:
+        raise ValueError("节点链接包含控制字符或为空")
+    if proto == "hysteria2":
+        pin = _cert_pin(d)
+        return uri, pin, hysteria_pin_details(uri, pin)
+    return uri, None, None
+
+
 def node_card(d, metadata, first_install=False):
-    """Print the client-facing fields, share URI and branded footer for one node."""
+    """Print the client-facing fields and share URI, then END and the Telegram contact."""
     d = Path(d)
     proto, host, port = metadata["proto"], metadata["host"], metadata["port"]
     name = metadata["client"]
@@ -1387,9 +1558,7 @@ def node_card(d, metadata, first_install=False):
     client = json.loads((d / name).read_text(encoding="utf-8"))
     mihomo = name == "client.yaml"    # The generated YAML uses the JSON subset.
     c = client["proxies" if mihomo else "outbounds"][0]
-    uri = (d / "share.txt").read_text(encoding="utf-8").rstrip("\r\n")
-    if not uri or clean(uri) != uri:
-        raise ValueError("节点链接包含控制字符或为空")
+    uri, hy_pin, hy_skip = read_share(d, proto)
     query = parse_qs(urlsplit(uri).query)
     if mihomo:
         tls = {"enabled": c.get("tls", False), "server_name": c.get("sni", c.get("servername", "")),
@@ -1398,7 +1567,7 @@ def node_card(d, metadata, first_install=False):
         tls = c.get("tls") or {}
     reality = tls.get("reality") or {}
     tls_on = tls.get("enabled", False)
-    cert_pin = _cert_pin(d) if tls_on and not reality.get("enabled") else ""
+    cert_pin = hy_pin or (_cert_pin(d) if tls_on and not reality.get("enabled") else "")
     print(title_line(f"{display_name(proto)}-{port}.json"))
     field("协议 (protocol)", (c.get("type") or proto).lower())
     field("地址 (address)", host)
@@ -1422,6 +1591,9 @@ def node_card(d, metadata, first_install=False):
             field("公钥 (Public key)", reality.get("public_key"))
             field("短ID (shortId)", reality.get("short_id"))
             field("指纹 (Fingerprint)", (tls.get("utls") or {}).get("fingerprint"))
+        elif proto == "hysteria2":
+            field("跳过证书验证 (allowInsecure)",
+                  f"{str(hy_skip).lower()}（设置，固定证书 > 证书指纹 (SHA-256)：{hy_pin}）")
         else:
             pinned_uri = (query.get("pinSHA256") or query.get("pcs") or [""])[0]
             # Native profile and share-link pinning are distinct validation methods.
@@ -1440,8 +1612,7 @@ def node_card(d, metadata, first_install=False):
     print(title_line("链接 (URL)"))
     print(paint(uri, "share"))
     print(title_line("END"))
-    print("作者 (by):", BRAND)
-    print("文档 (doc):", paint(DOCS, "link"))
+    print("关注TG：" + paint(TELEGRAM, "link"))
 MONEY066_EMBEDDED_MODULE_6
 cat >"$STAGE/maintenance.py" <<'MONEY066_EMBEDDED_MODULE_7'
 """@Money_066: scoped maintenance for the packaged Linux installer."""
@@ -1643,9 +1814,6 @@ os_id=$(source /etc/os-release; printf '%s' "${ID-}")
 case "$(uname -m)" in x86_64|aarch64|arm64) ;; *) die '只提供 amd64、arm64 内核。';; esac
 [[ "$(getconf LONG_BIT)" == 64 ]] || die '需要 64 位 Linux 用户空间。'
 [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null || die '需要由 systemd 作为系统管理器运行。'
-if [[ $mode == menu && ! -t 0 ]] && ! ( : </dev/tty ) 2>/dev/null; then
-    die '交互菜单需要终端；自动安装可使用 --install-only。'
-fi
 APP=/opt/money066
 ETC=/etc/money066
 UNITS=/etc/systemd/system
@@ -1658,7 +1826,7 @@ command -v flock >/dev/null || die '需要 util-linux（flock）。'
 exec 9>/run/money066-installer.lock
 flock -w 30 9 || die '另一个安装程序仍在运行。'
 # Only the installer clears the terminal, not the sb menu or standalone commands.
-if [[ $mode == menu && -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[2J\033[H'; fi
+if [[ $mode == auto && -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[2J\033[H'; fi
 stamp() {
     if [[ -t 1 && ! -v NO_COLOR && ${TERM:-dumb} != dumb ]]; then
         printf '\033[93m（%s）\033[0m %s\n' "$(date +%T)" "$*"
@@ -1864,7 +2032,7 @@ fi
 flock -u 9
 exec 9>&-
 printf '@Money_066 安装完成。管理命令：%s；固定入口：/usr/local/bin/@Money_066。\n' "$menu_command"
-if [[ $mode == menu ]]; then
+if [[ $mode == auto ]]; then
     cleanup; trap - EXIT
-    if [[ -t 0 ]]; then exec "$WRAP" setup; else exec "$WRAP" setup </dev/tty; fi
+    exec "$WRAP" setup </dev/null
 fi
