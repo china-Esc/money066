@@ -116,6 +116,8 @@ def install(destination, update=False):
             if len(meta) > 8 * MIB:
                 raise ValueError("发布元数据过大")
     tag, stem, url, digest, expected_size = select_asset(json.loads(meta), arch)
+    from terminal_ui import timestamp_log
+    timestamp_log("下载 sing-box > " + url)
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".money-066-", dir=str(dst.parent)) as tmp:
         archive, new = Path(tmp) / "download.tgz", Path(tmp) / "sing-box"
@@ -653,6 +655,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from profiles import CHOICES
 from render import render
+from terminal_ui import DOCS, display_name, menu_number, node_card, paint, timestamp_log, title_line
 
 BRAND = "@Money_066"
 ROOT = Path("/etc/money066")
@@ -662,9 +665,9 @@ CORE = LIB / "sing-box"
 CHOICES = dict(CHOICES, **{"socks5-tls": ("SOCKS5 over TLS", "tcp"), "https": ("HTTP 代理 / TLS", "tcp")})
 
 def protocols():
-    print(f"{BRAND} | 可选协议 / 传输")
+    print(title_line("请选择协议"))
     for n, (p, (label, net)) in enumerate(CHOICES.items(), 1):
-        print(f"{n:2}. {p:20} {label} [{net.upper()}]")
+        print(f"{menu_number(n, len(CHOICES))}{label}  [{net.upper()}]  {p}")
 
 def cmd(*args, check=True, quiet=False):
     return subprocess.run(list(map(str, args)), check=check, **(
@@ -709,7 +712,7 @@ def available(host, port, net):
             s=stack.enter_context(socket.socket(family, socket.SOCK_STREAM if transport=="tcp" else socket.SOCK_DGRAM))
             s.bind((host,port))
 
-def add(proto, host, port, reality=None):
+def add(proto, host, port, reality=None, first_install=False):
     import grp
     if proto not in CHOICES: raise ValueError("未知协议；用 protocols 查看")
     host=validate_host(host); port=int(port)
@@ -741,6 +744,7 @@ def add(proto, host, port, reality=None):
         gid=grp.getgrnam("money066-read").gr_gid
         d.mkdir(mode=0o700); attempted=[]
         try:
+            timestamp_log("生成配置文件...")
             result=render(d,proto,host,port,listen,back,reality,CORE)
             for fn in ("server.json","server.pem","server.key","stunnel.conf"):
                 f=d/fn
@@ -762,13 +766,12 @@ def add(proto, host, port, reality=None):
             else: print("清理服务未成功，保留配置："+str(d),file=sys.stderr)
             raise
     print(f"已添加 {node}；请在云安全组和防火墙放行 {port}/{net.upper()}。")
-    show(node)
+    print("\n使用协议: "+display_name(proto))
+    show(node,first_install=first_install)
 
-def show(node):
+def show(node,first_install=False):
     d=location(node); m=meta(d)
-    print(f'{BRAND} | {node} | {m["host"]}:{m["port"]}')
-    print((d/"share.txt").read_text().strip())
-    print("客户端配置："+str(d/m["client"]))
+    node_card(d,m,first_install=first_install)
 
 def listing():
     entries=nodes()
@@ -812,17 +815,20 @@ def pick(pattern=None):
         ds=[d for d in ds if text in d.name.lower()]
         if not ds:raise ValueError("未找到匹配的节点："+pattern)
     if len(ds)==1:return ds[0].name
-    for i,d in enumerate(ds,1): print(f"{i}. {d.name}")
+    for i,d in enumerate(ds,1): print(f"{menu_number(i, len(ds))}{d.name}")
     s=input("节点编号：").strip()
     if not s.isdigit() or not 1<=int(s)<=len(ds): raise ValueError("编号无效")
     return ds[int(s)-1].name
 
-def add_dialog(selected=None, host=None, port_hint=None, reality_hint=None):
+def add_dialog(selected=None, host=None, port_hint=None, reality_hint=None, first_install=False):
     if selected:
         if selected not in CHOICES: raise ValueError("未知协议；用 sb protocols 查看")
         nums=[list(CHOICES).index(selected)+1]
     else:
-        protocols(); raw=input("选择协议编号（多个用英文逗号分隔；回车返回）：").strip()
+        protocols()
+        prompt=("；回车默认 Hysteria2" if first_install else "；回车返回")
+        raw=input(f"请选择 [1-{len(CHOICES)}]（可用逗号多选{prompt}）:").strip()
+        if not raw and first_install:raw=str(list(CHOICES).index("hysteria2")+1)
         if not raw:return
         nums=[int(n.strip()) for n in raw.replace("，",",").split(",")]
     if not all(1<=n<=len(CHOICES) for n in nums):raise ValueError("协议编号超出范围")
@@ -854,7 +860,8 @@ def add_dialog(selected=None, host=None, port_hint=None, reality_hint=None):
         port=port_hint or (guess if selected and guess else input(f"{p} 的公网端口"+(f" [回车使用 {guess}]" if guess else "")+"：").strip() or guess)
         if not port:raise ValueError("需要输入空闲公网端口")
         reality=(reality_hint or input("REALITY 握手目标域名（支持 TLS 1.3）：").strip()) if p=="vless-reality" else None
-        add(p,host,port,reality)
+        add(p,host,port,reality,first_install=first_install)
+        first_install=False
 
 def change_port(node,newport):
     """Prepare + validate a sibling instance with the same credentials before retiring the old one."""
@@ -942,30 +949,73 @@ def change_port(node,newport):
 def bbr(action):
     cmd(sys.executable,LIB/"bbr.py",action)
 
-def menu():
-    if not nodes():
-        print(f"欢迎使用 {BRAND}，先选择要搭建的协议。")
-        try: add_dialog()
-        except (ValueError,OSError,RuntimeError,subprocess.CalledProcessError) as e: print("未完成："+str(e),file=sys.stderr)
+VERSION = "1.1.0"
+OPTIONS = ("添加配置","更改配置","查看配置","删除配置","运行管理","更新","卸载","帮助","其他","关于")
+
+def choose(labels, ask="请选择", main=False):
+    for i, label in enumerate(labels,1):
+        print(f"{menu_number(i, len(labels))}{label}")
+    print()
     while True:
-        print(f"\n{BRAND} | 1 添加协议  2 节点列表  3 查看链接  4 导出客户端  5 删除节点  6 重启节点  7 TCP BBR  8 更改端口  0 退出")
-        op=input("请选择：").strip()
-        try:
-            if op in ("0",""):return
-            if op=="1":add_dialog()
-            elif op=="2":listing()
-            elif op=="3":show(pick())
-            elif op=="4":export(pick())
-            elif op=="5":remove(pick())
-            elif op=="6": service("restart",pick())
-            elif op=="7":
-                x=input("1 查看 BBR  2 开启 BBR  3 恢复原设置：").strip()
-                if x in ("1","2","3"): bbr({"1":"status","2":"on","3":"off"}[x])
-            elif op=="8":
-                node=pick(); port=input("输入新公网端口；回车取消：").strip()
-                if port:change_port(node,port)
-            else:print("请选择菜单中的编号")
-        except (ValueError,OSError,RuntimeError,subprocess.CalledProcessError) as e: print("未完成："+str(e),file=sys.stderr)
+        try: val=input(f"{ask} [1-{len(labels)}]:").strip()
+        except EOFError: return 0
+        if val in ("","0","q"):return 0
+        if val.isdecimal() and 1<=int(val)<=len(labels):
+            i=int(val); print("选择: "+labels[i-1]); return i
+        print("请输入菜单中的编号；回车退出。")
+
+def core_line():
+    try:
+        top=subprocess.check_output([str(CORE),"version"],timeout=3,stderr=subprocess.DEVNULL,text=True).splitlines()[0]
+        match=re.search(r"\b(\d+\.\d+\.\d+[a-zA-Z0-9.+-]*)",top)
+        version=match.group(1) if match else "版本未知"
+    except (OSError,subprocess.SubprocessError,IndexError):version="版本未知"
+    states=[cmd("systemctl","is-active","--quiet",u,check=False)==0 for d in nodes() for u in units(d.name)]
+    status=("not configured" if not states else "running" if all(states) else "partial" if any(states) else "stopped")
+    return f"sing-box {version}: "+paint(status,"green" if status=="running" else "yellow")
+
+def help_page():
+    print(title_line("常用命令"))
+    for k,v in (("sb","主菜单"),("sb add","添加配置"),("sb change","更改端口"),("sb info","查看配置"),
+                ("sb del","删除配置"),("sb url","仅打印链接"),("sb status","查看状态"),("sb export","导出客户端"),
+                ("sb bbr","开启 TCP BBR")):
+        print(f"  {k:<12} {v}")
+    print("文档 (doc):", DOCS)
+
+def menu():
+    print(); print(title_line(f"sing-box script v{VERSION} by {BRAND}"))
+    print(core_line()); print("文档 (doc):",paint(DOCS,"link")); print()
+    op=choose(OPTIONS)
+    if op==1:add_dialog()
+    elif op==2:
+        node=pick(); port=input("输入新公网端口；回车取消：").strip()
+        if port: change_port(node,port)
+    elif op==3:show(pick())
+    elif op==4:remove(pick())
+    elif op==5:
+        options=("查看状态","启动节点","停止节点","重启节点","查看日志","检查配置")
+        n=choose(options)
+        if n==1:listing()
+        elif n in (2,3,4): service(("start","stop","restart")[n-2],pick())
+        elif n==5:
+            u=units(pick()); cmd("journalctl",*(t for i in u for t in ("-u",i)),"--no-pager","-n","100")
+        elif n==6:
+            d=location(pick());cmd(CORE,"check","-c",d/"server.json"); print("配置检查通过。")
+    elif op==6:
+        from maintenance import update_core
+        if input("检查并更新 sing-box 内核？[y/N]:").strip().lower()=="y":update_core()
+        else:print("已取消")
+    elif op==7:
+        from maintenance import uninstall
+        uninstall()
+    elif op==8:help_page()
+    elif op==9:
+        n=choose(("查看 TCP BBR","开启 TCP BBR","恢复 BBR 原设置","导出客户端配置","查看分享链接"))
+        if n in (1,2,3):bbr(("status","on","off")[n-1])
+        elif n==4:export(pick())
+        elif n==5:print((location(pick())/"share.txt").read_text().strip())
+    elif op==10:
+        print(title_line(f"sing-box script v{VERSION}"));print("作者 (by):",BRAND);print("项目 (doc):",DOCS)
 
 def service(action,node):
     location(node); us=units(node)
@@ -975,7 +1025,7 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(prog=BRAND,description="可选协议的节点管理器")
     sp=parser.add_subparsers(dest="action")
-    for a in ("protocols","list","menu"):sp.add_parser(a)
+    for a in ("protocols","list","menu","setup"):sp.add_parser(a)
     sp.add_parser("help",aliases=["h"])
     addp=sp.add_parser("add",aliases=["a"]); addp.add_argument("protocol",nargs="?")
     addp.add_argument("host_or_port",nargs="?"); addp.add_argument("port",nargs="?",type=int)
@@ -994,7 +1044,10 @@ def main():
     if act=="protocols": protocols(); return
     if act=="version":cmd(CORE,"version");return
     if os.geteuid()!=0: raise RuntimeError("请使用 sudo 或 root")
-    if act in (None,"menu"): menu()
+    if act=="setup":
+        if nodes():menu()
+        else:add_dialog(first_install=True)
+    elif act in (None,"menu"): menu()
     elif act=="list":listing()
     elif act=="add":
         p=ALIASES.get(args.protocol.lower(),args.protocol.lower()) if args.protocol else None
@@ -1240,6 +1293,336 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 MONEY066_EMBEDDED_MODULE_5
+cat >"$STAGE/terminal_ui.py" <<'MONEY066_EMBEDDED_MODULE_6'
+"""@Money_066 | terminal presentation only; no mutations or network calls."""
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import sys
+import unicodedata
+from urllib.parse import parse_qs, urlsplit
+
+BRAND = "@Money_066"
+DOCS = "https://github.com/china-Esc/money066#readme"
+_STYLE = {
+    "value": "97;44",       # pale text on terminal blue, as in the reference
+    "warning": "97;41", "share": "4;97;44",
+    "yellow": "93", "green": "92", "blue": "94", "red": "91",
+    "dim": "90", "link": "4", "bold": "1",
+}
+_NAMES = {"hysteria2": "Hysteria2", "vless": "VLESS", "vmess": "VMess",
+          "trojan": "Trojan", "shadowsocks": "Shadowsocks", "anytls": "AnyTLS",
+          "tuic": "TUIC", "https": "HTTPS", "socks5": "SOCKS5"}
+_VARIANTS = {"tls": "TLS", "reality": "REALITY", "h2": "H2-TLS",
+             "httpupgrade": "HTTPUpgrade-TLS", "ws": "WS-TLS", "2022": "2022"}
+_ESC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def clean(value):
+    """Never let data read from a node send escape/control characters."""
+    if isinstance(value, bool):
+        value = str(value).lower()
+    value = _ESC.sub("", str(value))
+    return "".join(ch for ch in value if unicodedata.category(ch) not in ("Cc", "Cf", "Cs"))
+
+
+def tty_color():
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+
+def paint(value, style):
+    value = clean(value)
+    return ("\033[" + _STYLE[style] + "m" + value + "\033[0m") if tty_color() and style in _STYLE else value
+
+
+def title_line(title, dots=False):
+    rule = "." * 12 if dots else "-" * 13
+    return rule + " " + clean(title) + " " + rule
+
+
+def timestamp_log(message):
+    print(paint(datetime.now().strftime("（%H:%M:%S）"), "yellow"), clean(message), flush=True)
+
+
+def menu_number(number, total):
+    return f"（{number}）" + " " * (1 + len(str(total)) - len(str(number)))
+
+
+def display_name(proto):
+    base, _, variant = str(proto).partition("-")
+    label = _NAMES.get(base, base)
+    return label + ("-" + _VARIANTS.get(variant, variant) if variant else "")
+
+
+def field(label, value):
+    if value is None or value == "" or value == []:
+        return
+    if isinstance(value, list):
+        value = ", ".join(clean(item) for item in value)
+    label = clean(label)
+    cells = sum(0 if unicodedata.combining(c) else
+                2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in label)
+    stop = max(24, ((cells + 2 + 7) // 8) * 8)
+    print(label + " " * (stop - cells) + "= " + paint(value, "value"))
+
+
+def _cert_pin(d):
+    file = d / "server.pem"
+    if not file.is_file() or file.is_symlink():
+        return ""
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(file.read_text(encoding="ascii"))).hexdigest().upper()
+
+
+def node_card(d, metadata, first_install=False):
+    """Print the client-facing fields, share URI and branded footer for one node."""
+    d = Path(d)
+    proto, host, port = metadata["proto"], metadata["host"], metadata["port"]
+    name = metadata["client"]
+    if name not in ("client.json", "client.yaml") or (d / name).is_symlink():
+        raise ValueError("客户端配置文件名无效")
+    client = json.loads((d / name).read_text(encoding="utf-8"))
+    mihomo = name == "client.yaml"    # The generated YAML uses the JSON subset.
+    c = client["proxies" if mihomo else "outbounds"][0]
+    uri = (d / "share.txt").read_text(encoding="utf-8").rstrip("\r\n")
+    if not uri or clean(uri) != uri:
+        raise ValueError("节点链接包含控制字符或为空")
+    query = parse_qs(urlsplit(uri).query)
+    if mihomo:
+        tls = {"enabled": c.get("tls", False), "server_name": c.get("sni", c.get("servername", "")),
+               "insecure": bool(c.get("skip-cert-verify", False))}
+    else:
+        tls = c.get("tls") or {}
+    reality = tls.get("reality") or {}
+    tls_on = tls.get("enabled", False)
+    cert_pin = _cert_pin(d) if tls_on and not reality.get("enabled") else ""
+    print(title_line(f"{display_name(proto)}-{port}.json"))
+    field("协议 (protocol)", (c.get("type") or proto).lower())
+    field("地址 (address)", host)
+    field("端口 (port)", port)
+    field("用户名 (Username)", c.get("username"))
+    field("用户ID (id)", c.get("uuid"))
+    field("密码 (password)", c.get("password"))
+    field("加密方式 (encryption)", c.get("method") or c.get("security"))
+    field("流控 (flow)", c.get("flow"))
+    tr = c.get("transport") or {}
+    if tr or proto.startswith(("vmess", "vless", "trojan")):
+        field("传输协议 (network)", "h2" if tr.get("type") == "http" else tr.get("type", "tcp"))
+    field("路径 (path)", tr.get("path"))
+    if tls_on:
+        field("传输层安全 (TLS)", "reality" if reality.get("enabled") else "tls")
+        sni = tls.get("server_name")
+        if sni and (sni != host or reality.get("enabled")):
+            field("SNI (serverName)", sni)
+        field("应用层协议协商 (Alpn)", tls.get("alpn"))
+        if reality.get("enabled"):
+            field("公钥 (Public key)", reality.get("public_key"))
+            field("短ID (shortId)", reality.get("short_id"))
+            field("指纹 (Fingerprint)", (tls.get("utls") or {}).get("fingerprint"))
+        else:
+            pinned_uri = (query.get("pinSHA256") or query.get("pcs") or [""])[0]
+            # Native profile and share-link pinning are distinct validation methods.
+            share_insecure = query.get("insecure", ["0"])[0].lower() in ("1", "true")
+            native_insecure = tls.get("insecure", False)
+            trust = "跳过" if native_insecure else ("固定证书指纹" if mihomo else "校验专用 CA")
+            validation = ("true" if native_insecure else "false") + "（客户端配置：" + trust + "）"
+            if share_insecure and pinned_uri and cert_pin and pinned_uri.lower() == cert_pin.lower():
+                validation += "；分享链接：true，仅信任固定指纹"
+            field("跳过证书验证 (allowInsecure)", validation)
+            field("证书指纹 (SHA-256)", cert_pin or None)
+    if first_install:
+        print()
+        print(paint("警告!", "warning"), "首次安装请查看脚本帮助文档：", paint(DOCS, "link"), sep=" ")
+    print()
+    print(title_line("链接 (URL)"))
+    print(paint(uri, "share"))
+    print(title_line("END"))
+    print("作者 (by):", BRAND)
+    print("文档 (doc):", paint(DOCS, "link"))
+MONEY066_EMBEDDED_MODULE_6
+cat >"$STAGE/maintenance.py" <<'MONEY066_EMBEDDED_MODULE_7'
+"""@Money_066: scoped maintenance for the packaged Linux installer."""
+import contextlib
+import errno
+import filecmp
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+from profiles import CHOICES
+
+APP = Path("/opt/money066")
+ETC = Path("/etc/money066")
+UNITS = Path("/etc/systemd/system")
+BIN = Path("/usr/local/bin")
+INSTALL_LOCK = Path("/run/money066-installer.lock")
+SIGN = "# Managed by @Money_066 (installer v1)"
+MARK = ".money066-managed-v1"
+TEMPLATES = ("money066@.service", "money066-tls@.service")
+MODULES = ("bootstrap.py", "profiles.py", "shares.py", "render.py", "manage.py", "bbr.py",
+           "terminal_ui.py", "maintenance.py")
+NODE_FILES = ("node.json", "server.json", "server.key", "server.pem", "ca.pem", "share.txt",
+              "client.json", "client.yaml", "client-export.tar.gz", "stunnel.conf")
+
+def reg(p):
+    return not p.is_symlink() and p.is_file() and p.stat().st_uid == 0
+
+def owned_dir(p):
+    m = p / MARK
+    return p.resolve() == p and p.is_dir() and p.stat().st_uid == 0 and reg(m) and SIGN in m.read_text().splitlines()
+
+def signed(path, extra=None):
+    if not reg(path): return False
+    try: lines = path.read_text().splitlines() if path.stat().st_size < 32768 else []
+    except UnicodeError: return False
+    return SIGN in lines and (not extra or extra in lines)
+
+@contextlib.contextmanager
+def locked():
+    import fcntl
+    if os.geteuid() != 0: raise RuntimeError("维护需要 root")
+    with INSTALL_LOCK.open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        if not all(owned_dir(p) for p in (APP, ETC)) or (ETC/"nodes").resolve() != ETC/"nodes":
+            raise RuntimeError("安装标记或节点目录不匹配，保留现状")
+        with (ETC/".nodes.lock").open("a") as n:
+            fcntl.flock(n, fcntl.LOCK_EX)
+            yield
+
+def checked_nodes():
+    result = []
+    for d in sorted((ETC/"nodes").iterdir()):
+        if d.is_symlink() or not d.is_dir() or d.stat().st_uid != 0 or not reg(d/"node.json"): continue
+        m = json.loads((d/"node.json").read_text())
+        protocol, port = m.get("proto"), m.get("port")
+        if protocol not in set(CHOICES)|{"https","socks5-tls"} or type(port)!=int or not 1<=port<=65535 or d.name != "%s-%s"%(protocol, port):
+            raise RuntimeError("节点元数据不匹配："+str(d))
+        result.append(d)
+    return result
+
+def per_node(d):
+    return ["money066@"+d.name+".service"] + (["money066-tls@"+d.name+".service"] if d.name.startswith("socks5-tls-") else [])
+
+def sc(*args, output=False):
+    r=subprocess.run(["systemctl",*args],check=True,text=True,stdout=subprocess.PIPE if output else None)
+    return r.stdout.strip() if output else None
+
+def services(ds):
+    for name in TEMPLATES:
+        if not signed(UNITS/name): raise RuntimeError("systemd 模板不是本工具管理的："+name)
+    names=[n for d in ds for n in per_node(d)]
+    # Avoid disrupting any manually-created instances using our templates.
+    for args in (("list-units","--all","--plain"),("list-unit-files",)):
+        lines=sc(*args,"--no-pager","--no-legend","money066@*.service","money066-tls@*.service",output=True)
+        for line in lines.splitlines():
+            unit=line.lstrip("● ").split()[0] if line.lstrip("● ").split() else ""
+            if unit.endswith(".service") and unit not in set(names)|set(TEMPLATES):
+                raise RuntimeError("发现不在节点清单中的服务，保留现状："+unit)
+    active=[]
+    for n in names:
+        expected=UNITS/(n.split("@",1)[0]+"@.service")
+        if sc("show",n,"-p","FragmentPath","--value",output=True)!=str(expected):
+            raise RuntimeError("发现其他来源的服务："+n)
+        state=sc("show",n,"-p","ActiveState","--value",output=True)
+        if state=="active": active.append(n)
+        elif state not in ("inactive","failed"): raise RuntimeError("服务正在切换状态，请稍后重试："+n)
+    return active
+
+def restart_and_verify(active):
+    for n in active: sc("restart",n)
+    if active: time.sleep(1)
+    for n in active: sc("is-active","--quiet",n)
+
+def update_core():
+    import bootstrap
+    with locked():
+        core=APP/"sing-box"
+        if not reg(core): raise RuntimeError("找不到受管内核")
+        ds=checked_nodes(); active=services(ds)
+        with tempfile.TemporaryDirectory(dir=str(APP),prefix=".core-update-") as tmp:
+            work=Path(tmp); new=work/"candidate"; old=work/"previous"
+            print("下载并核对官方稳定版内核…",flush=True); bootstrap.install(str(new))
+            subprocess.run([str(new),"version"],check=True)
+            for d in ds:
+                for cfg in [d/"server.json"]+([d/"client.json"] if (d/"client.json").exists() else []):
+                    if not reg(cfg): raise RuntimeError("配置来源不匹配："+str(cfg))
+                    subprocess.run([str(new),"check","-c",str(cfg)],check=True)
+            if filecmp.cmp(core,new,shallow=False):
+                print("已经是此发行版，无需重启服务。"); return
+            os.link(str(core),str(old))
+            try:
+                os.replace(str(new),str(core))
+                restart_and_verify(active)
+            except BaseException:
+                os.replace(str(old),str(core))
+                print("更新未完成，已恢复原内核；正在恢复先前运行的服务。",file=sys.stderr)
+                restart_and_verify(active)
+                raise
+    print("内核更新完成。未修改开机自启设置。")
+
+def empty_rmdir(p):
+    if p.exists() and not p.is_symlink():
+        try: p.rmdir()
+        except OSError as e:
+            if e.errno!=errno.ENOTEMPTY: raise
+            print("保留含额外文件的目录："+str(p))
+
+def remove_known(p):
+    if reg(p): p.unlink()
+
+def uninstall():
+    print("卸载会移除本工具的所有节点、凭据、内核和管理命令；需要保留的客户端配置请先导出。")
+    if input("输入 UNINSTALL @Money_066 确认；回车取消：").strip()!="UNINSTALL @Money_066":
+        print("已取消。"); return False
+    with locked():
+        ds=checked_nodes(); services(ds)
+        import bbr
+        state=bbr.get_state()
+        if bbr.own_conf() or state.get("mode") in ("on","pending"):
+            # bbr.py acquires its own lock, checks its signed config, preserves admin changes.
+            try: subprocess.run([sys.executable,str(APP/"bbr.py"),"off"],check=True)
+            except subprocess.CalledProcessError as e:
+                raise RuntimeError("恢复 BBR 失败，节点和管理器均已保留；先用 sb bbr status 检查") from e
+        for d in ds:
+            for u in reversed(per_node(d)): sc("disable","--now",u)
+        for d in ds:
+            for n in NODE_FILES: remove_known(d/n)
+            empty_rmdir(d)
+        for name in TEMPLATES: (UNITS/name).unlink()
+        sc("daemon-reload")
+        for name in ("@Money_066","sb","sing-box"):
+            p=BIN/name; label=("# @Money_066 compatibility wrapper: "+name) if name!="@Money_066" else None
+            if signed(p,label): p.unlink()
+        for name in (*MODULES,"sing-box"): remove_known(APP/name)
+        cache=APP/"__pycache__"
+        if cache.is_dir() and not cache.is_symlink():
+            known={f[:-3] for f in MODULES}
+            for p in cache.iterdir():
+                if re.fullmatch(r"[a-z_]+\.cpython-[0-9]+(?:\.opt-[0-9]+)?\.pyc",p.name) and p.name.split(".",1)[0] in known: remove_known(p)
+            empty_rmdir(cache)
+        empty_rmdir(ETC/"nodes")
+        if state and bbr.get_state().get("mode")=="off": remove_known(bbr.STATE)
+        for n in (".bbr.lock",".nodes.lock"): remove_known(ETC/n)
+        for p in (ETC,APP):
+            if set(p.iterdir())=={p/MARK}:
+                if p==ETC:
+                    # Keep provenance for the retained system group. A later install
+                    # can then distinguish it from a conflicting administrator group.
+                    print("保留空的安装标记和服务组，以便重装。")
+                    continue
+                (p/MARK).unlink(); empty_rmdir(p)
+            else: print("保留其他文件和目录所有权标记："+str(p))
+    print("卸载完成。未卸载共享软件包，未调整 SSH / 防火墙。")
+    return True
+MONEY066_EMBEDDED_MODULE_7
 
 }
 stage_modules
@@ -1274,6 +1657,17 @@ command -v flock >/dev/null || die '需要 util-linux（flock）。'
 # /run is root-owned, unlike shared lock directories.
 exec 9>/run/money066-installer.lock
 flock -w 30 9 || die '另一个安装程序仍在运行。'
+# Only the installer clears the terminal, not the sb menu or standalone commands.
+if [[ $mode == menu && -t 1 && ${TERM:-dumb} != dumb ]]; then printf '\033[2J\033[H'; fi
+stamp() {
+    if [[ -t 1 && ! -v NO_COLOR && ${TERM:-dumb} != dumb ]]; then
+        printf '\033[93m（%s）\033[0m %s\n' "$(date +%T)" "$*"
+    else
+        printf '（%s） %s\n' "$(date +%T)" "$*"
+    fi
+}
+printf '\n.......... sing-box script by @Money_066 ..........\n\n'
+stamp '开始安装...'
 owned_dir() {
     local d=$1
     [[ -d $d && ! -L $d && -f $d/$MARK && ! -L $d/$MARK ]] &&
@@ -1303,6 +1697,7 @@ command -v openssl >/dev/null || deps+=(openssl)
 command -v ss >/dev/null || deps+=(iproute2)
 [[ -s /etc/ssl/certs/ca-certificates.crt ]] || deps+=(ca-certificates)
 if (( ${#deps[@]} )); then
+    stamp "安装依赖: ${deps[*]}"
     apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update </dev/null
     DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Lock::Timeout=90 install -y --no-install-recommends "${deps[@]}" </dev/null
 fi
@@ -1321,11 +1716,12 @@ chmod 0755 "$APP"
 install -d -m 0750 -o root -g "$GROUP" "$ETC" "$ETC/nodes"
 [[ -d /usr/local/bin ]] || install -d -m 0755 /usr/local/bin
 first_bbr=0; [[ -f $APP/bbr.py ]] || first_bbr=1
-for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py; do
+for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py terminal_ui.py maintenance.py; do
     if [[ -L $APP/$n || ( -e $APP/$n && ! -f $APP/$n ) ]]; then
         die "目标不是普通文件：$APP/$n"
     fi
 done
+stamp "检查 sing-box 内核..."
 python3 "$STAGE/bootstrap.py" "$APP/sing-box"
 "$APP/sing-box" version >/dev/null || die '内核未能执行，请检查 CPU 架构和系统环境。'
 atomic_install() {
@@ -1387,7 +1783,7 @@ optional_wrapper() {
     fi
     return 0
 }
-for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py; do
+for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py terminal_ui.py maintenance.py; do
     atomic_install "$STAGE/$n" "$APP/$n" 0644
 done
 cat >"$STAGE/wrapper" <<'WRAPPER'
@@ -1460,6 +1856,7 @@ if optional_wrapper sing-box /usr/local/bin "${lookup_dirs[@]}"; then
 fi
 atomic_install "$STAGE/core.unit" "$UNITS/money066@.service" 0644
 atomic_install "$STAGE/tls.unit" "$UNITS/money066-tls@.service" 0644
+stamp "加载 systemd 服务配置..."
 systemctl daemon-reload
 if (( first_bbr && ! no_bbr )); then
     /usr/bin/python3 -I "$APP/bbr.py" auto || printf '%s\n' '@Money_066: 自动设置 BBR 未成功；继续安装。' >&2
@@ -1469,5 +1866,5 @@ exec 9>&-
 printf '@Money_066 安装完成。管理命令：%s；固定入口：/usr/local/bin/@Money_066。\n' "$menu_command"
 if [[ $mode == menu ]]; then
     cleanup; trap - EXIT
-    if [[ -t 0 ]]; then exec "$WRAP"; else exec "$WRAP" </dev/tty; fi
+    if [[ -t 0 ]]; then exec "$WRAP" setup; else exec "$WRAP" setup </dev/tty; fi
 fi
