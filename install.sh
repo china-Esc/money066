@@ -11,7 +11,8 @@ cat <<'HELP'
   bash install.sh --no-bbr        跳过首次安装的 TCP BBR 自动设置；可与 --install-only 同用
   bash install.sh --list          只查看可选协议（Python 3.8+；不安装、不联网）
   bash install.sh --help          查看帮助
-安装后，直接运行 @Money_066 可再次进入菜单。
+安装后运行 sb 进入管理菜单；如名称已由其他程序使用，则运行 @Money_066。
+sing-box 名称空闲时也可作为管理命令；实际内核固定在 /opt/money066/sing-box。
 HELP
 }
 mode=menu; no_bbr=0
@@ -648,6 +649,7 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from profiles import CHOICES
 from render import render
@@ -795,20 +797,48 @@ def export(node):
         if tmp.exists(): tmp.unlink()
     print("客户端压缩包（内含连接凭据）："+str(target))
 
-def pick():
+ALIASES={"hy":"hysteria2","hy2":"hysteria2","r":"vless-reality","reality":"vless-reality",
+         "ss":"shadowsocks","ss2022":"shadowsocks-2022","socks":"socks5-tls","socks5":"socks5-tls",
+         "wss":"vmess-ws","h2":"vmess-h2","hu":"vmess-httpupgrade","vws":"vless-ws","vh2":"vless-h2",
+         "vhu":"vless-httpupgrade","tws":"trojan-ws","th2":"trojan-h2","thu":"trojan-httpupgrade"}
+
+def pick(pattern=None):
     ds=nodes()
     if not ds: raise ValueError("目前没有节点")
+    if pattern:
+        text=ALIASES.get(pattern.lower(),pattern.lower())
+        for d in ds:
+            if d.name.lower()==text: return d.name
+        ds=[d for d in ds if text in d.name.lower()]
+        if not ds:raise ValueError("未找到匹配的节点："+pattern)
+    if len(ds)==1:return ds[0].name
     for i,d in enumerate(ds,1): print(f"{i}. {d.name}")
     s=input("节点编号：").strip()
     if not s.isdigit() or not 1<=int(s)<=len(ds): raise ValueError("编号无效")
     return ds[int(s)-1].name
 
-def add_dialog():
-    protocols(); raw=input("选择协议编号（多个用英文逗号分隔；回车返回）：").strip()
-    if not raw:return
-    nums=[int(n.strip()) for n in raw.replace("，",",").split(",")]
+def add_dialog(selected=None, host=None, port_hint=None, reality_hint=None):
+    if selected:
+        if selected not in CHOICES: raise ValueError("未知协议；用 sb protocols 查看")
+        nums=[list(CHOICES).index(selected)+1]
+    else:
+        protocols(); raw=input("选择协议编号（多个用英文逗号分隔；回车返回）：").strip()
+        if not raw:return
+        nums=[int(n.strip()) for n in raw.replace("，",",").split(",")]
     if not all(1<=n<=len(CHOICES) for n in nums):raise ValueError("协议编号超出范围")
-    host=validate_host(input("客户端连接的公网 IPv4/IPv6 或域名："))
+    if not host:
+        current=list(dict.fromkeys(meta(d)["host"] for d in nodes()))
+        hint=current[0] if len(current)==1 else ""
+        if not hint and not current and shutil.which("ip"):
+            try:
+                device=json.loads(subprocess.check_output(["ip","-j","addr","show","scope","global"],timeout=4,text=True))
+                addr=[str(ipaddress.ip_address(x["local"])) for iface in device for x in iface.get("addr_info",[])
+                      if ipaddress.ip_address(x["local"]).is_global]
+                preferred=[x for x in addr if ":" not in x] or addr
+                if len(set(preferred))==1:hint=preferred[0]
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError):pass
+        host=hint if selected and hint else input("客户端连接的公网 IPv4/IPv6 或域名"+(" ["+hint+"]" if hint else "")+"：").strip() or hint
+    host=validate_host(host)
     for n in dict.fromkeys(nums):
         p=list(CHOICES)[n-1]
         net=CHOICES[p][1]; bind="::" if ":" in host else "0.0.0.0"
@@ -821,10 +851,93 @@ def add_dialog():
             try: available(bind,candidate,net)
             except OSError: continue
             guess=candidate; break
-        port=input(f"{p} 的公网端口"+(f" [回车使用 {guess}]" if guess else "")+"：").strip() or guess
+        port=port_hint or (guess if selected and guess else input(f"{p} 的公网端口"+(f" [回车使用 {guess}]" if guess else "")+"：").strip() or guess)
         if not port:raise ValueError("需要输入空闲公网端口")
-        reality=input("REALITY 握手目标域名（支持 TLS 1.3）：").strip() if p=="vless-reality" else None
+        reality=(reality_hint or input("REALITY 握手目标域名（支持 TLS 1.3）：").strip()) if p=="vless-reality" else None
         add(p,host,port,reality)
+
+def change_port(node,newport):
+    """Prepare + validate a sibling instance with the same credentials before retiring the old one."""
+    newport=int(newport)
+    if not 1<=newport<=65535:raise ValueError("端口范围 1–65535")
+    with lock():
+        old=location(node); m=meta(old); proto=m["proto"]; oldport=m["port"]; net=CHOICES[proto][1]
+        if oldport==newport:print("端口未变。");return
+        ident=f"{proto}-{newport}"; dst=location(ident,False)
+        if dst.exists():raise ValueError("新节点 ID 已存在")
+        assigned=[meta(d) for d in nodes()]
+        if any((x["port"]==newport and set(net.split("+")) & set(CHOICES[x["proto"]][1].split("+"))) or
+               (x.get("backport")==newport and "tcp" in net) for x in assigned):raise ValueError("新端口已分配")
+        listen="::" if ":" in m["host"] else "0.0.0.0"
+        available(listen,newport,net)
+        oldunits=units(node); newunits=units(ident)
+        active=[cmd("systemctl","is-active","--quiet",u,check=False)==0 for u in oldunits]
+        enabled=[cmd("systemctl","is-enabled","--quiet",u,check=False)==0 for u in oldunits]
+        touched=[]; switched=False
+        dst.mkdir(mode=0o700)
+        try:
+            for n in ("server.pem","server.key","ca.pem","server.json",m["client"],"share.txt","stunnel.conf"):
+                src=old/n
+                if src.is_symlink():raise ValueError("发现异常符号链接")
+                if not src.exists():continue
+                shutil.copy2(src,dst/n); os.chown(dst/n,0,src.stat().st_gid)
+            s=json.loads((dst/"server.json").read_text()); inbound=s["inbounds"][0]
+            def write_json(file,data):file.write_text(json.dumps(data,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+            c=json.loads((dst/m["client"]).read_text())
+            if proto=="socks5-tls":
+                blocked={v for x in assigned for v in (x["port"],x.get("backport"))}|{newport}
+                for _ in range(64):
+                    back=20000+secrets.randbelow(30000)
+                    if back in blocked:continue
+                    try:available("127.0.0.1",back,"tcp");break
+                    except OSError:pass
+                else:raise ValueError("没有空闲内部端口")
+                m["backport"]=back;inbound["listen_port"]=back;c["proxies"][0]["port"]=newport
+                st=dst/"stunnel.conf"; conf=st.read_text().replace(str(old)+"/",str(dst)+"/")
+                conf,n=re.subn(r"(?m)^(accept = .+:)\d+$",lambda x:x[1]+str(newport),conf)
+                conf,k=re.subn(r"(?m)^connect = 127\.0\.0\.1:\d+$","connect = 127.0.0.1:"+str(back),conf)
+                if n!=1 or k!=1:raise ValueError("stunnel 配置格式与模板不匹配")
+                st.write_text(conf)
+            else:
+                inbound["listen_port"]=newport
+                tls=inbound.get("tls",{})
+                for key,n in (("certificate_path","server.pem"),("key_path","server.key")):
+                    if key in tls:tls[key]=str(dst/n)
+                c["outbounds"][0]["server_port"]=newport
+            write_json(dst/"server.json",s);write_json(dst/m["client"],c)
+            share=dst/"share.txt"; parts=urlsplit(share.read_text().strip()); left,colon,last=parts.netloc.rpartition(":")
+            if not colon or last!=str(oldport):raise ValueError("分享链接与当前端口不匹配")
+            share.write_text(urlunsplit(parts._replace(netloc=left+":"+str(newport)))+"\n")
+            os.chown(dst,0,old.stat().st_gid); dst.chmod(0o750)
+            cmd(CORE,"check","-c",dst/"server.json")
+            if m["client"]=="client.json":cmd(CORE,"check","-c",dst/m["client"])
+            for i,u in enumerate(newunits):
+                touched.append(u)
+                if enabled[i]:cmd("systemctl","enable",u)
+                if active[i]:cmd("systemctl","start",u)
+            if any(active):time.sleep(1)
+            for i,u in enumerate(newunits):
+                if active[i]:cmd("systemctl","is-active","--quiet",u)
+            m["port"]=newport;write_json(dst/"node.json",m)
+            switched=True
+            for u in oldunits[::-1]:cmd("systemctl","disable","--now",u)
+        except BaseException:
+            restored=True
+            if switched:
+                for i,u in enumerate(oldunits):
+                    if enabled[i] and cmd("systemctl","enable",u,check=False):restored=False
+                    if active[i] and cmd("systemctl","start",u,check=False):restored=False
+            if not restored:
+                raise RuntimeError(f"原服务未完全恢复，已保留两个节点的资料，请检查 {node} 和 {ident}")
+            cleaned=[cmd("systemctl","disable","--now",u,check=False)==0 for u in reversed(touched)]
+            if all(cleaned):
+                shutil.rmtree(dst)
+            else:
+                print("新服务未完全清理，配置仍保留于："+str(dst),file=sys.stderr)
+            raise
+        shutil.rmtree(old)
+    print("已更换端口，请放行新端口并重新导入链接。")
+    show(ident)
 
 def bbr(action):
     cmd(sys.executable,LIB/"bbr.py",action)
@@ -835,7 +948,7 @@ def menu():
         try: add_dialog()
         except (ValueError,OSError,RuntimeError,subprocess.CalledProcessError) as e: print("未完成："+str(e),file=sys.stderr)
     while True:
-        print(f"\n{BRAND} | 1 添加协议  2 节点列表  3 查看链接  4 导出客户端  5 删除节点  6 重启节点  7 TCP BBR  0 退出")
+        print(f"\n{BRAND} | 1 添加协议  2 节点列表  3 查看链接  4 导出客户端  5 删除节点  6 重启节点  7 TCP BBR  8 更改端口  0 退出")
         op=input("请选择：").strip()
         try:
             if op in ("0",""):return
@@ -848,6 +961,9 @@ def menu():
             elif op=="7":
                 x=input("1 查看 BBR  2 开启 BBR  3 恢复原设置：").strip()
                 if x in ("1","2","3"): bbr({"1":"status","2":"on","3":"off"}[x])
+            elif op=="8":
+                node=pick(); port=input("输入新公网端口；回车取消：").strip()
+                if port:change_port(node,port)
             else:print("请选择菜单中的编号")
         except (ValueError,OSError,RuntimeError,subprocess.CalledProcessError) as e: print("未完成："+str(e),file=sys.stderr)
 
@@ -859,23 +975,63 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(prog=BRAND,description="可选协议的节点管理器")
     sp=parser.add_subparsers(dest="action")
-    for a in ("protocols","list","menu"): sp.add_parser(a)
-    addp=sp.add_parser("add"); addp.add_argument("protocol",choices=CHOICES); addp.add_argument("host"); addp.add_argument("port",type=int); addp.add_argument("--reality-name")
-    for a in ("show","export","remove","start","stop","restart"):
-        p=sp.add_parser(a); p.add_argument("id")
-        if a=="remove":p.add_argument("--yes",action="store_true")
-    sp.add_parser("bbr").add_argument("mode",choices=["on","off","status"])
-    args=parser.parse_args(); act=args.action
+    for a in ("protocols","list","menu"):sp.add_parser(a)
+    sp.add_parser("help",aliases=["h"])
+    addp=sp.add_parser("add",aliases=["a"]); addp.add_argument("protocol",nargs="?")
+    addp.add_argument("host_or_port",nargs="?"); addp.add_argument("port",nargs="?",type=int)
+    addp.add_argument("--reality-name")
+    for a,shorts in (("info",["i","show"]),("url",[]),("export",[]),("del",["d","remove"]),("log",[]),("test",["t"]),
+                     ("start",[]),("stop",[]),("restart",[]),("status",["s"]),("change",["c"])):
+        p=sp.add_parser(a,aliases=shorts);p.add_argument("id",nargs="?")
+        if a=="del":p.add_argument("--yes",action="store_true")
+        if a=="change":p.add_argument("field",choices=["port"],nargs="?");p.add_argument("new_port",nargs="?",type=int)
+    p=sp.add_parser("port");p.add_argument("id",nargs="?");p.add_argument("new_port",nargs="?",type=int)
+    sp.add_parser("version",aliases=["v"])
+    sp.add_parser("bbr").add_argument("mode",choices=["on","off","status"],nargs="?",default="on")
+    args=parser.parse_args()
+    act={"a":"add","c":"change","i":"info","show":"info","d":"del","remove":"del","s":"status","h":"help","v":"version","t":"test"}.get(args.action,args.action)
+    if act=="help":parser.print_help();return
     if act=="protocols": protocols(); return
+    if act=="version":cmd(CORE,"version");return
     if os.geteuid()!=0: raise RuntimeError("请使用 sudo 或 root")
     if act in (None,"menu"): menu()
     elif act=="list":listing()
-    elif act=="add":add(args.protocol,args.host,args.port,args.reality_name)
-    elif act=="show":show(args.id)
-    elif act=="export":export(args.id)
-    elif act=="remove":remove(args.id,args.yes)
+    elif act=="add":
+        p=ALIASES.get(args.protocol.lower(),args.protocol.lower()) if args.protocol else None
+        host=args.host_or_port;port=args.port
+        if host and host.isdecimal():
+            if port is not None:raise ValueError("简写格式为 sb add 协议 [端口]，当前版本的凭据自动生成")
+            port=int(host);host=None
+        if p and host and port:add(p,host,port,args.reality_name)
+        else:add_dialog(p,host,port,args.reality_name)
+    elif act=="info":show(pick(args.id))
+    elif act=="url":print((location(pick(args.id))/"share.txt").read_text().strip())
+    elif act=="export":export(pick(args.id))
+    elif act=="del":remove(pick(args.id),args.yes)
+    elif act=="status":
+        if not args.id:listing()
+        else:
+            for u in units(pick(args.id)):cmd("systemctl","status","--no-pager",u,check=False)
+    elif act=="log":
+        us=units(pick(args.id)) if args.id else ["money066@*.service","money066-tls@*.service"]
+        cmd("journalctl",*(flag for u in us for flag in ("-u",u)),"--no-pager","-n","100")
+    elif act=="test":
+        ds=[location(pick(args.id))] if args.id else nodes()
+        if not ds:print("暂无节点");return
+        for d in ds:
+            cmd(CORE,"check","-c",d/"server.json")
+            if (d/"client.json").exists():cmd(CORE,"check","-c",d/"client.json")
+            print(f"{d.name} 配置通过校验")
+    elif act in ("change","port"):
+        selected=pick(args.id)
+        print("可修改：公网端口（证书与认证信息保持不变）。")
+        port=args.new_port if args.new_port is not None else input("输入新公网端口；回车取消：").strip()
+        if port!="":change_port(selected,port)
     elif act=="bbr":bbr(args.mode)
-    else:service(act,args.id)
+    else:
+        if args.id:service(act,pick(args.id))
+        else:
+            for d in nodes():service(act,d.name)
 
 if __name__=="__main__":
     try: main()
@@ -1096,6 +1252,7 @@ if [[ $mode == list ]]; then
     exit $?
 fi
 [[ $EUID == 0 ]] || die '安装请在 root shell 运行（仅 --help 和 --list 无需 root）。'
+original_path=${PATH-}
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ "$(uname -s)" == Linux && -r /etc/os-release ]] || die '仅支持 Linux Debian / Ubuntu。'
 os_id=$(source /etc/os-release; printf '%s' "${ID-}")
@@ -1177,6 +1334,59 @@ atomic_install() {
     if install -m "$perm" -o root -g root -- "$src" "$t" && mv -fT -- "$t" "$dst"; then return; fi
     rm -f -- "$t"; die "写入失败：$dst"
 }
+# Optional management names: never displace a local command, a distro binary,
+# or an alternatives entry merely because /usr/local/bin is ahead of /usr/bin.
+compat_collision() {
+    local name=$1 destdir=$2 d candidate
+    shift 2
+    for d in "$@"; do
+        [[ -n $d ]] || d=.
+        [[ -d $d ]] || continue
+        [[ $d -ef $destdir ]] && continue
+        candidate=$d/$name
+        # An admin may already have linked another PATH name to this very shim.
+        if [[ -e $candidate && -e $destdir/$name && $candidate -ef $destdir/$name ]]; then continue; fi
+        if [[ -e $candidate || -L $candidate ]]; then printf '%s' "$candidate"; return 0; fi
+    done
+    return 1
+}
+owned_compat() {
+    local dest=$1 label=$2
+    [[ -f $dest && ! -L $dest && "$(stat -c '%u' -- "$dest")" == 0 ]] &&
+        grep -Fxq -- "$SIGN" "$dest" && grep -Fxq -- "$label" "$dest"
+}
+optional_wrapper() {
+    local name=$1 destdir=$2 label dst other t
+    shift 2
+    label="# @Money_066 compatibility wrapper: $name"
+    dst=$destdir/$name
+    if [[ -e $dst || -L $dst ]]; then
+        if ! owned_compat "$dst" "$label"; then
+            printf '保留已有命令 %s；未安装同名管理入口。\n' "$dst" >&2
+            return 1
+        fi
+    fi
+    if other=$(compat_collision "$name" "$destdir" "$@"); then
+        # A real command may have been installed after our previous install.
+        # Remove only our own marked compatibility shim, not that other command.
+        if owned_compat "$dst" "$label"; then rm -f -- "$dst" || return 1; fi
+        printf '保留已有命令 %s；未安装同名管理入口。\n' "$other" >&2
+        return 1
+    fi
+    printf '%s\n' '#!/bin/sh' "$SIGN" "$label" 'exec /usr/local/bin/@Money_066 "$@"' >"$STAGE/wrap-$name" || return 1
+    if owned_compat "$dst" "$label"; then
+        if ! cmp -s -- "$STAGE/wrap-$name" "$dst"; then atomic_install "$STAGE/wrap-$name" "$dst" 0755; fi
+    else
+        # First install uses link(2), not mv --force: even a concurrent foreign
+        # file created after the checks above will not be overwritten.
+        t=$(mktemp -- "$destdir/.money066-alias.XXXXXXXX") || return 1
+        if ! install -m 0755 -o root -g root -- "$STAGE/wrap-$name" "$t" || ! ln -T -- "$t" "$dst"; then
+            rm -f -- "$t"; return 1
+        fi
+        rm -f -- "$t"
+    fi
+    return 0
+}
 for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py; do
     atomic_install "$STAGE/$n" "$APP/$n" 0644
 done
@@ -1241,6 +1451,13 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 TLSUNIT
 atomic_install "$STAGE/wrapper" "$WRAP" 0755
+IFS=: read -r -a lookup_dirs <<< "$original_path"
+lookup_dirs+=(/usr/local/bin /usr/local/sbin /usr/bin /usr/sbin /bin /sbin /snap/bin /etc/alternatives)
+menu_command=@Money_066
+if optional_wrapper sb /usr/local/bin "${lookup_dirs[@]}"; then menu_command=sb; fi
+if optional_wrapper sing-box /usr/local/bin "${lookup_dirs[@]}"; then
+    printf '%s\n' '另一个管理入口：sing-box（内核：/opt/money066/sing-box）。'
+fi
 atomic_install "$STAGE/core.unit" "$UNITS/money066@.service" 0644
 atomic_install "$STAGE/tls.unit" "$UNITS/money066-tls@.service" 0644
 systemctl daemon-reload
@@ -1249,7 +1466,7 @@ if (( first_bbr && ! no_bbr )); then
 fi
 flock -u 9
 exec 9>&-
-printf '%s\n' '@Money_066 安装完成。以后执行 @Money_066 即可打开菜单。'
+printf '@Money_066 安装完成。管理命令：%s；固定入口：/usr/local/bin/@Money_066。\n' "$menu_command"
 if [[ $mode == menu ]]; then
     cleanup; trap - EXIT
     if [[ -t 0 ]]; then exec "$WRAP"; else exec "$WRAP" </dev/tty; fi
