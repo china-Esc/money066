@@ -1,6 +1,6 @@
 # @Money_066 · sing-box 节点管理器
 
-在新服务器上，粘贴安装命令并回车一次：脚本自动下载所需组件，识别公网 IP，随机选择空闲 UDP 端口并启动 **Hysteria2**。不用选协议，也不用输入地址、端口或密码。安装完成后会显示节点参数和分享链接，`END` 下一行显示「关注TG：[https://t.me/Money_066](https://t.me/Money_066)」，然后返回命令行。想管理节点时再输入 `sb`。
+在新服务器上，粘贴安装命令并回车一次：脚本自动下载所需组件，尝试开启并验证系统 **TCP BBR**，识别公网 IP，随机选择空闲 UDP 端口并启动 **Hysteria2**。内核不支持 BBR 时会提示并继续安装。不用选协议，也不用输入地址、端口或密码。安装完成后会显示节点参数和分享链接，`END` 下一行显示「关注TG：[https://t.me/Money_066](https://t.me/Money_066)」，然后返回命令行。想管理节点时再输入 `sb`。
 
 ## 一键安装
 
@@ -30,18 +30,68 @@ bash money066-install.sh
 
 如果服务器有多个公网地址，或自动识别失败，请先在同一个 root Bash 终端用 `export MONEY066_PUBLIC_IP=你的公网IP` 指定客户端能访问的实际公网 IP，再运行安装命令。在 NAT 网络下，还需把对应公网 UDP 端口转发到本机的同一端口。
 
-### 协议选择
+### 添加配置：选择协议
 
-| 家族 | 可选传输或实现 |
-|---|---|
-| Hysteria2、TUIC v5 | QUIC / UDP |
-| VLESS | TCP+TLS、REALITY+Vision、WebSocket+TLS、HTTP/2+TLS、HTTPUpgrade+TLS |
-| VMess AEAD、Trojan | TCP+TLS、WebSocket+TLS、HTTP/2+TLS、HTTPUpgrade+TLS |
-| Shadowsocks | AES-128-GCM、2022-BLAKE3-AES-128-GCM |
-| AnyTLS | TCP |
-| 标准代理 | SOCKS5 over TLS（TCP 转发）、HTTPS 代理（标准 HTTP CONNECT over TLS） |
+首次安装仍然自动创建 Hysteria2。要再添加节点，输入 `sb`，在主菜单输入 `1` 并回车；也可以直接运行 `sb add`。第二层菜单按下列顺序显示，选择时只输入数字。例如输入 `3` 添加 Hysteria2，输入 `21` 添加 Socks，输入 `22` 添加标准 HTTP 代理。
 
-首次自动安装的是 Hysteria2。如果想另外安装上表中的协议，运行 `sb add`（或在 `sb` 菜单按 `1`）。这里可以从 20 项中选一个或用逗号选多个，再填写客户端能访问的公网 IP 或域名，为每项指定端口。选 REALITY 时，另填可用的 TLS 1.3 握手目标域名；普通 TLS 节点自动生成专用 CA 和证书，不要求已有域名。只有选 SOCKS5 over TLS 才会安装 stunnel4。
+```text
+请选择协议:
+
+（1）  TUIC
+（2）  Trojan
+（3）  Hysteria2
+（4）  VMess-WS
+（5）  VMess-TCP
+（6）  VMess-HTTP
+（7）  VMess-QUIC
+（8）  Shadowsocks
+（9）  VMess-H2-TLS
+（10） VMess-WS-TLS
+（11） VLESS-H2-TLS
+（12） VLESS-WS-TLS
+（13） Trojan-H2-TLS
+（14） Trojan-WS-TLS
+（15） VMess-HTTPUpgrade-TLS
+（16） VLESS-HTTPUpgrade-TLS
+（17） Trojan-HTTPUpgrade-TLS
+（18） VLESS-REALITY
+（19） VLESS-HTTP2-REALITY
+（20） AnyTLS
+（21） Socks
+（22） HTTP
+
+请选择 [1-22]:
+```
+
+**选完协议，只问端口**。例如在协议菜单选择 TUIC 并使用端口 5533：
+
+```text
+请选择 [1-22]:1
+选择: TUIC
+
+请输入端口:5533
+使用: 5533
+```
+
+脚本自动确定节点地址、生成凭据并启动节点，随后显示参数和可复制的分享链接。端口处直接按回车会随机分配一个空闲端口；输错协议编号、端口无效或被占用时会提示重输。要一次添加多个协议，用逗号分隔编号，再按提示为每个协议选择端口。
+
+容易混淆的几项：
+
+- **（4）VMess-WS** 不加外层 TLS，命令为 `sb add vmess-ws-plain`；**（10）VMess-WS-TLS** 使用 TLS，原命令 `sb add vmess-ws` 保持不变。
+- **（6）VMess-HTTP** 使用 HTTP/1.1，不是 **（9）VMess-H2-TLS**。**（7）VMess-QUIC** 使用 UDP，QUIC 自身使用 TLS 1.3 和 `h3`。
+- **（18）VLESS-REALITY** 与 **（19）VLESS-HTTP2-REALITY** 默认使用 `www.cloudflare.com` 作为 TLS 握手目标，不另行提问。另有握手目标时，可在运行 `sb` 前设置 `MONEY066_REALITY_NAME`，或用 `sb add` 的 `--reality-name` 覆盖。第 19 项的传输是 HTTP/2。
+- **（21）Socks** 是带账号密码的标准 SOCKS5，不带 TLS，命令为 `sb add socks-plain`。原有 `sb add socks`、`sb add socks5` 仍指向 SOCKS5 over TLS。
+- **（22）HTTP** 是带账号密码的标准 HTTP 代理，命令为 `sb add http`。只需选择端口，地址和账号密码由脚本自动配置。它不带 TLS，不是 **（6）VMess-HTTP**；需要加密代理登录信息时，应选择 `sb add https`。
+
+以下配置继续通过命令添加，不占上面 22 个编号：
+
+```bash
+sb add vless-tls          # VLESS / TCP + TLS
+sb add vmess-tls          # VMess / TCP + TLS
+sb add shadowsocks-2022   # Shadowsocks 2022
+sb add socks5-tls         # SOCKS5 over TLS（需要时安装 stunnel4）
+sb add https              # HTTPS 代理（HTTP CONNECT over TLS）
+```
 
 ## 常用管理命令
 
@@ -61,16 +111,45 @@ bash money066-install.sh
 请选择 [1-9]:
 ```
 
-选择「查看配置」时，只有一个节点就直接显示详情；有多个节点则先选编号。节点参数按中英文字段对齐，分享链接单独一行，输出结束后返回命令行。支持颜色的终端会用蓝底标出参数；重定向输出时使用纯文本。安装日志的时间也用成对括号显示，例如 `（12:34:56） 开始安装...`。
+**（2）更改配置**：先按编号选节点，再选需要改的字段。以 TUIC 为例：
 
-![首次自动安装 Hysteria2 并显示链接；随后输入 sb 打开九项管理菜单（演示数据）](./终端预览.svg)
+```text
+请选择配置:
+（1） Hysteria2-38657.json
+（2） TUIC-5533.json
+请选择 [1-2]:2
+选择: TUIC-5533.json
+
+请选择更改:
+（1） 更改协议
+（2） 更改端口
+（3） 更改密码
+（4） 更改 UUID
+请选择 [1-4]:
+```
+
+其他协议只显示实际使用的凭据，例如 Hysteria2 显示密码，VLESS 显示 UUID。输入新值，也可以在密码或 UUID 提示处输入 `auto` 随机生成；回车取消。只改端口会保留原证书及身份凭据。换协议则保留原地址、端口，确认后生成新协议的凭据和分享链接。如果传输从 TCP 换成 UDP（或相反），还需放行新传输类型。修改完成后使用新链接，或重新运行 `sb export`。
+
+**（3）查看配置**：只有一个节点时直接显示；有多个时会列出 `协议名-端口.json`。选择编号后显示该节点当前的地址、端口、认证参数和完整链接。`END` 下一行只保留 TG 地址。终端中参数用蓝底标出，重定向时输出纯文本。
+
+**（4）删除配置**：先选具体节点，确认屏显示完整配置名。最后按 **Enter 确认删除**，按 **Ctrl+C 取消**。只停止并移除所选节点，不删除其他节点、管理器或系统 BBR 设置。
+
+| 菜单 | 功能 |
+|---|---|
+| （5）运行管理 | 启动、停止、重启指定节点，查看状态、最近日志，或检查服务端、客户端配置及分享链接。 |
+| （6）更新 | 确认后下载并校验 sing-box 内核；用候选内核检查已有配置，再切换并恢复之前运行的服务。此项更新内核，不更新管理菜单。 |
+| （7）卸载 | 只有输入完整的 `UNINSTALL @Money_066` 才卸载本工具及受管节点；直接回车取消。 |
+| （8）帮助 | 显示常用命令及文档地址。 |
+| （9）其他 | 查看、启用或恢复 TCP BBR 设置；导出所选节点的客户端配置；仅显示所选节点的分享链接。 |
+
+![终端示例：首次自动安装 Hysteria2，输入 sb 打开九项主菜单，选择添加配置后显示 22 项协议](./终端预览.svg)
 
 在服务器的 root Bash 终端运行，无需在命令里输入 `@Money_066`。下面四条命令都可以不带参数，按提示操作：
 
 ```bash
 sb               # 打开管理菜单
 sb add           # 添加节点，选择要安装的协议
-sb change        # 修改已有节点的公网端口；保留证书和凭据
+sb change        # 选节点，更改协议、端口、密码或 UUID（按协议显示）
 sb info          # 查看节点信息和分享链接
 sb del           # 选择并确认删除一个节点
 ```
@@ -81,7 +160,8 @@ sb del           # 选择并确认删除一个节点
 sb status        # 查看节点运行状态
 sb url           # 输出所选节点的分享链接
 sb export        # 导出所选节点的客户端资料
-sb protocols     # 列出可选的协议与传输
+sb protocols     # 显示菜单中的 22 项协议
+sb protocols --all  # 查看全部配置的命令名称（含菜单外的配置）
 sb help          # 查看支持的命令
 ```
 

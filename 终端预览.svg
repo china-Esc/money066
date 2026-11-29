@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1450" height="3080" viewBox="0 0 1450 3080" role="img" aria-labelledby="title desc">
+<title id="title">@Money_066 · 安装与管理终端预览</title>
+<desc id="desc">首次安装自动检测 TCP BBR 并配置 Hysteria2。手动输入 sb 显示九项主菜单，输入 1 在新菜单中选择 22 种协议。示例选择 TUIC，只需再输入端口 5533，就会生成节点并显示分享链接、END 和 Telegram 关注地址。所有凭据均为演示数据。</desc>
+<defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#20394a"/><stop offset="1" stop-color="#152d3e"/></linearGradient></defs>
+<style>
+text{font:16px Consolas,"DejaVu Sans Mono","Microsoft YaHei","Noto Sans CJK SC",monospace;fill:#eef4fa}
+.hd{font:600 26px "Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#182d3a}.meta{font:15px "Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#395464}
+.cap{font:600 16px "Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#d5e3ee}.dim{fill:#bccee0}.green{fill:#79dcaa}.gold{fill:#f2d58e}.link{fill:#eef4ff;text-decoration:underline}
+</style>
+<rect width="1450" height="3080" fill="#edf2f4"/>
+<text x="32" y="42" class="hd" xml:space="preserve">@Money_066 · 安装与管理</text>
+<text x="32" y="70" class="meta" xml:space="preserve">终端预览（节选） · IP、端口、密码、指纹均为演示值，链接不用于连接。</text>
+<rect x="26" y="92" width="1398" height="681" rx="8" fill="url(#bg)"/>
+<rect x="26" y="92" width="1398" height="38" rx="6" fill="#152736"/>
+<text x="48" y="118" class="cap" xml:space="preserve">01   首次运行安装命令</text>
+<text x="50" y="162" class="dim" xml:space="preserve">root@demo:~#</text>
+<text x="181" y="162" class="" xml:space="preserve">bash &lt;(wget -qO- -o- https\://github.com/china-Esc/money066/raw/main/install.sh)</text>
+<text x="50" y="201" class="dim" xml:space="preserve">.......... sing-box script by @Money_066 ..........</text>
+<text x="50" y="228" class="gold" xml:space="preserve">（12:34:56）</text>
+<text x="178" y="228" class="" xml:space="preserve">开始安装...</text>
+<text x="50" y="254" class="gold" xml:space="preserve">（12:34:57）</text>
+<text x="178" y="254" class="" xml:space="preserve">检查 sing-box 内核...</text>
+<text x="50" y="278" class="dim" xml:space="preserve">TCP BBR 已启用并验证；持久化：/etc/sysctl.d/99-z-money066-bbr.conf</text>
+<text x="50" y="302" class="gold" xml:space="preserve">（12:35:01）</text>
+<text x="178" y="302" class="" xml:space="preserve">生成配置文件...</text>
+<text x="50" y="324" class="" xml:space="preserve">使用协议: Hysteria2</text>
+<text x="50" y="344" class="dim" xml:space="preserve">------------- Hysteria2-38657.json -------------</text>
+<text x="50" y="373" class="" xml:space="preserve">协议 (protocol)</text>
+<text x="340" y="373" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="357" width="91" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="373" class="" xml:space="preserve">hysteria2</text>
+<text x="50" y="399" class="" xml:space="preserve">地址 (address)</text>
+<text x="340" y="399" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="383" width="101" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="399" class="" xml:space="preserve">192.0.2.44</text>
+<text x="50" y="425" class="" xml:space="preserve">端口 (port)</text>
+<text x="340" y="425" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="409" width="53" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="425" class="" xml:space="preserve">38657</text>
+<text x="50" y="451" class="" xml:space="preserve">密码 (password)</text>
+<text x="340" y="451" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="435" width="130" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="451" class="" xml:space="preserve">demo-password</text>
+<text x="50" y="477" class="" xml:space="preserve">传输层安全 (TLS)</text>
+<text x="340" y="477" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="461" width="34" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="477" class="" xml:space="preserve">tls</text>
+<text x="50" y="503" class="" xml:space="preserve">应用层协议协商 (Alpn)</text>
+<text x="340" y="503" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="487" width="25" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="503" class="" xml:space="preserve">h3</text>
+<text x="50" y="529" class="" xml:space="preserve">跳过证书验证 (allowInsecure)</text>
+<text x="340" y="529" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="513" width="1046" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="529" class="" xml:space="preserve">true（设置，固定证书 &gt; 证书指纹 (SHA-256)：8CD348328D38120EE36F776B4B1924D6AAAA479F2283FFC4E7A7974D384F08CA）</text>
+<rect x="48" y="577" width="53" height="21" rx="0" fill="#9e3540"/>
+<text x="50" y="593" class="" xml:space="preserve">警告!</text>
+<text x="108" y="593" class="" xml:space="preserve">首次安装请查看脚本帮助文档：</text>
+<text x="359" y="593" class="link" xml:space="preserve">https://github.com/china-Esc/money066#readme</text>
+<text x="50" y="629" class="dim" xml:space="preserve">------------- 链接 (URL) -------------</text>
+<rect x="48" y="639" width="903" height="21" rx="0" fill="#174f92"/>
+<text x="50" y="655" class="link" xml:space="preserve">hysteria2://demo-password@192.0.2.44:38657/?sni=192.0.2.44&amp;alpn=h3&amp;insecure=1&amp;allowInsecure=1&amp;</text>
+<rect x="48" y="663" width="836" height="21" rx="0" fill="#174f92"/>
+<text x="50" y="679" class="link" xml:space="preserve">pinSHA256=8CD348328D38120EE36F776B4B1924D6AAAA479F2283FFC4E7A7974D384F08CA#%40Money_066</text>
+<text x="50" y="704" class="dim" xml:space="preserve">------------- END -------------</text>
+<text x="50" y="728" class="" xml:space="preserve">关注TG：https://t.me/Money_066</text>
+<text x="50" y="754" class="dim" xml:space="preserve">root@demo:~#</text>
+<rect x="179" y="741" width="8" height="15" rx="0" fill="#79dcaa"/>
+<rect x="26" y="786" width="1398" height="474" rx="8" fill="url(#bg)"/>
+<rect x="26" y="786" width="1398" height="38" rx="6" fill="#152736"/>
+<text x="48" y="812" class="cap" xml:space="preserve">02   安装完成后，手动输入 sb</text>
+<text x="50" y="853" class="dim" xml:space="preserve">root@demo:~#</text>
+<text x="181" y="853" class="" xml:space="preserve">sb</text>
+<text x="50" y="887" class="dim" xml:space="preserve">------------- sing-box script v1.4.0 by @Money_066 -------------</text>
+<text x="50" y="913" class="" xml:space="preserve">sing-box 1.14.6:</text>
+<text x="214" y="913" class="green" xml:space="preserve">running</text>
+<text x="50" y="939" class="" xml:space="preserve">文档 (doc):</text>
+<text x="162" y="939" class="link" xml:space="preserve">https://github.com/china-Esc/money066#readme</text>
+<text x="50" y="978" class="gold" xml:space="preserve">（1）</text>
+<text x="116" y="978" class="" xml:space="preserve">添加配置</text>
+<text x="50" y="1003" class="gold" xml:space="preserve">（2）</text>
+<text x="116" y="1003" class="" xml:space="preserve">更改配置</text>
+<text x="50" y="1028" class="gold" xml:space="preserve">（3）</text>
+<text x="116" y="1028" class="" xml:space="preserve">查看配置</text>
+<text x="50" y="1053" class="gold" xml:space="preserve">（4）</text>
+<text x="116" y="1053" class="" xml:space="preserve">删除配置</text>
+<text x="50" y="1078" class="gold" xml:space="preserve">（5）</text>
+<text x="116" y="1078" class="" xml:space="preserve">运行管理</text>
+<text x="50" y="1103" class="gold" xml:space="preserve">（6）</text>
+<text x="116" y="1103" class="" xml:space="preserve">更新</text>
+<text x="50" y="1128" class="gold" xml:space="preserve">（7）</text>
+<text x="116" y="1128" class="" xml:space="preserve">卸载</text>
+<text x="50" y="1153" class="gold" xml:space="preserve">（8）</text>
+<text x="116" y="1153" class="" xml:space="preserve">帮助</text>
+<text x="50" y="1178" class="gold" xml:space="preserve">（9）</text>
+<text x="116" y="1178" class="" xml:space="preserve">其他</text>
+<text x="50" y="1235" class="" xml:space="preserve">请选择 [1-9]:1</text>
+<rect x="26" y="1274" width="1398" height="1086" rx="8" fill="url(#bg)"/>
+<rect x="26" y="1274" width="1398" height="38" rx="6" fill="#152736"/>
+<text x="48" y="1300" class="cap" xml:space="preserve">03   输入 1 进入「添加配置」：选择协议并填写端口（TUIC 示例，输出节选）</text>
+<text x="50" y="1342" class="" xml:space="preserve">选择: 添加配置</text>
+<text x="50" y="1382" class="" xml:space="preserve">请选择协议:</text>
+<text x="50" y="1424" class="gold" xml:space="preserve">（1）</text>
+<text x="118" y="1424" class="" xml:space="preserve">TUIC</text>
+<text x="50" y="1447" class="gold" xml:space="preserve">（2）</text>
+<text x="118" y="1447" class="" xml:space="preserve">Trojan</text>
+<text x="50" y="1470" class="gold" xml:space="preserve">（3）</text>
+<text x="118" y="1470" class="" xml:space="preserve">Hysteria2</text>
+<text x="50" y="1493" class="gold" xml:space="preserve">（4）</text>
+<text x="118" y="1493" class="" xml:space="preserve">VMess-WS</text>
+<text x="50" y="1516" class="gold" xml:space="preserve">（5）</text>
+<text x="118" y="1516" class="" xml:space="preserve">VMess-TCP</text>
+<text x="50" y="1539" class="gold" xml:space="preserve">（6）</text>
+<text x="118" y="1539" class="" xml:space="preserve">VMess-HTTP</text>
+<text x="50" y="1562" class="gold" xml:space="preserve">（7）</text>
+<text x="118" y="1562" class="" xml:space="preserve">VMess-QUIC</text>
+<text x="50" y="1585" class="gold" xml:space="preserve">（8）</text>
+<text x="118" y="1585" class="" xml:space="preserve">Shadowsocks</text>
+<text x="50" y="1608" class="gold" xml:space="preserve">（9）</text>
+<text x="118" y="1608" class="" xml:space="preserve">VMess-H2-TLS</text>
+<text x="50" y="1631" class="gold" xml:space="preserve">（10）</text>
+<text x="118" y="1631" class="" xml:space="preserve">VMess-WS-TLS</text>
+<text x="50" y="1654" class="gold" xml:space="preserve">（11）</text>
+<text x="118" y="1654" class="" xml:space="preserve">VLESS-H2-TLS</text>
+<text x="50" y="1677" class="gold" xml:space="preserve">（12）</text>
+<text x="118" y="1677" class="" xml:space="preserve">VLESS-WS-TLS</text>
+<text x="50" y="1700" class="gold" xml:space="preserve">（13）</text>
+<text x="118" y="1700" class="" xml:space="preserve">Trojan-H2-TLS</text>
+<text x="50" y="1723" class="gold" xml:space="preserve">（14）</text>
+<text x="118" y="1723" class="" xml:space="preserve">Trojan-WS-TLS</text>
+<text x="50" y="1746" class="gold" xml:space="preserve">（15）</text>
+<text x="118" y="1746" class="" xml:space="preserve">VMess-HTTPUpgrade-TLS</text>
+<text x="50" y="1769" class="gold" xml:space="preserve">（16）</text>
+<text x="118" y="1769" class="" xml:space="preserve">VLESS-HTTPUpgrade-TLS</text>
+<text x="50" y="1792" class="gold" xml:space="preserve">（17）</text>
+<text x="118" y="1792" class="" xml:space="preserve">Trojan-HTTPUpgrade-TLS</text>
+<text x="50" y="1815" class="gold" xml:space="preserve">（18）</text>
+<text x="118" y="1815" class="" xml:space="preserve">VLESS-REALITY</text>
+<text x="50" y="1838" class="gold" xml:space="preserve">（19）</text>
+<text x="118" y="1838" class="" xml:space="preserve">VLESS-HTTP2-REALITY</text>
+<text x="50" y="1861" class="gold" xml:space="preserve">（20）</text>
+<text x="118" y="1861" class="" xml:space="preserve">AnyTLS</text>
+<text x="50" y="1884" class="gold" xml:space="preserve">（21）</text>
+<text x="118" y="1884" class="" xml:space="preserve">Socks</text>
+<text x="50" y="1907" class="gold" xml:space="preserve">（22）</text>
+<text x="118" y="1907" class="" xml:space="preserve">HTTP</text>
+<text x="50" y="1954" class="" xml:space="preserve">请选择 [1-22]:1</text>
+<text x="50" y="1983" class="" xml:space="preserve">选择: TUIC</text>
+<text x="50" y="2012" class="" xml:space="preserve">请输入端口:5533</text>
+<text x="50" y="2041" class="" xml:space="preserve">使用: 5533</text>
+<text x="50" y="2076" class="gold" xml:space="preserve">（12:36:00）</text>
+<text x="178" y="2076" class="" xml:space="preserve">生成配置文件...</text>
+<text x="50" y="2105" class="" xml:space="preserve">使用协议: TUIC</text>
+<text x="50" y="2131" class="dim" xml:space="preserve">------------- TUIC-5533.json -------------</text>
+<text x="50" y="2159" class="" xml:space="preserve">地址 (address)</text>
+<text x="340" y="2159" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="2143" width="101" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="2159" class="" xml:space="preserve">192.0.2.44</text>
+<text x="50" y="2185" class="" xml:space="preserve">端口 (port)</text>
+<text x="340" y="2185" class="dim" xml:space="preserve">=</text>
+<rect x="363" y="2169" width="44" height="21" rx="0" fill="#174f92"/>
+<text x="365" y="2185" class="" xml:space="preserve">5533</text>
+<text x="50" y="2221" class="dim" xml:space="preserve">------------- 链接 (URL) -------------</text>
+<rect x="48" y="2231" width="855" height="21" rx="0" fill="#174f92"/>
+<text x="50" y="2247" class="link" xml:space="preserve">tuic://00000000-0000-4000-8000-000000000001:demo-password@192.0.2.44:5533?sni=192.0.2.44&amp;</text>
+<rect x="48" y="2255" width="913" height="21" rx="0" fill="#174f92"/>
+<text x="50" y="2271" class="link" xml:space="preserve">pinSHA256=854a3a9d9da628b7ebe94d4dab0820d0a53324ce4e67f10d86f585c97ddf2447&amp;alpn=h3#%40Money_066</text>
+<text x="50" y="2297" class="dim" xml:space="preserve">------------- END -------------</text>
+<text x="50" y="2322" class="" xml:space="preserve">关注TG：https://t.me/Money_066</text>
+<text x="50" y="2347" class="dim" xml:space="preserve">root@demo:~#</text>
+<rect x="179" y="2334" width="8" height="15" rx="0" fill="#79dcaa"/>
+<rect x="26" y="2376" width="1398" height="674" rx="8" fill="url(#bg)"/>
+<rect x="26" y="2376" width="1398" height="38" rx="6" fill="#152736"/>
+<text x="48" y="2402" class="cap" xml:space="preserve">04   输入 2、3 或 4：按配置名称更改、查看或删除（独立操作节选）</text>
+<text x="50" y="2450" class="" xml:space="preserve">选择: 更改配置</text>
+<text x="50" y="2480" class="" xml:space="preserve">请选择配置:</text>
+<text x="50" y="2511" class="" xml:space="preserve">（1） Hysteria2-38657.json</text>
+<text x="50" y="2538" class="" xml:space="preserve">（2） TUIC-5533.json</text>
+<text x="50" y="2570" class="" xml:space="preserve">请选择 [1-2]:2</text>
+<text x="50" y="2597" class="" xml:space="preserve">选择: TUIC-5533.json</text>
+<text x="50" y="2633" class="" xml:space="preserve">请选择更改:</text>
+<text x="50" y="2667" class="" xml:space="preserve">（1） 更改协议</text>
+<text x="50" y="2695" class="" xml:space="preserve">（2） 更改端口</text>
+<text x="50" y="2723" class="" xml:space="preserve">（3） 更改密码</text>
+<text x="50" y="2751" class="" xml:space="preserve">（4） 更改 UUID</text>
+<text x="50" y="2784" class="" xml:space="preserve">请选择 [1-4]:</text>
+<text x="50" y="2840" class="cap" xml:space="preserve">选择: 查看配置</text>
+<text x="50" y="2874" class="" xml:space="preserve">选择: Hysteria2-38657.json</text>
+<text x="50" y="2901" class="dim" xml:space="preserve">显示该节点的实时参数、证书指纹、分享链接与 TG 页脚。</text>
+<text x="50" y="2951" class="cap" xml:space="preserve">选择: 删除配置</text>
+<text x="50" y="2982" class="" xml:space="preserve">是否删除配置文件？ TUIC-5533.json</text>
+<text x="50" y="3010" class="" xml:space="preserve">按 Enter 回车键继续，或按 Ctrl+C 取消：</text>
+</svg>

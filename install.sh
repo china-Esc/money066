@@ -210,7 +210,30 @@ CHOICES = {
     "shadowsocks-2022": ("Shadowsocks 2022 / BLAKE3-AES-128-GCM", "tcp+udp"),
     "anytls": ("AnyTLS / TCP + TLS", "tcp"),
     "tuic": ("TUIC v5 / QUIC", "udp"),
+    "vmess-ws-plain": ("VMess-WS", "tcp"),
+    "vmess-tcp": ("VMess-TCP", "tcp"),
+    "vmess-http": ("VMess-HTTP", "tcp"),
+    "vmess-quic": ("VMess-QUIC", "udp"),
+    "vless-h2-reality": ("VLESS-HTTP2-REALITY", "tcp"),
+    "socks": ("Socks", "tcp"),
+    "http": ("HTTP", "tcp"),
 }
+
+REALITY_PROFILES = frozenset(("vless-reality", "vless-h2-reality"))
+PLAIN_VMESS = frozenset(("vmess-ws-plain", "vmess-tcp", "vmess-http"))
+
+
+def needs_certificate(name):
+    return not (name in REALITY_PROFILES or name in PLAIN_VMESS or
+                name in ("socks", "http") or name.startswith("shadowsocks"))
+
+
+def add_path_transport(kind, auth, inbound, outbound):
+    path = auth["path"]
+    if not re.fullmatch(r"/[A-Za-z0-9/_\-]+", path):
+        raise ValueError("传输路径不正确")
+    inbound["transport"] = {"type": kind, "path": path}
+    outbound["transport"] = {"type": kind, "path": path}
 
 
 def new_auth():
@@ -244,6 +267,16 @@ def build(name, host, port, ca_pem, auth):
     outbound = {"type": typ, "tag": "%s-%s-out" % (name, port), "server": host,
                 "server_port": port}
 
+    if name in ("socks", "http"):
+        username, password = auth.get("username"), auth.get("password")
+        if not username or not password:
+            raise ValueError("标准代理需要独立的用户名和密码")
+        inbound["users"] = [{"username": username, "password": password}]
+        outbound.update(username=username, password=password)
+        if name == "socks":
+            outbound.update(version="5", network="tcp")
+        return inbound, outbound
+
     if typ == "shadowsocks":
         # Empty network means TCP and UDP. AES-GCM uses a high-entropy password.
         if name == "shadowsocks-2022":
@@ -271,13 +304,22 @@ def build(name, host, port, ca_pem, auth):
         user["alterId"] = 0
         outbound.update(security="auto", alter_id=0)
     inbound["users"] = [user]
+    if typ == "tuic":
+        # QUIC congestion control belongs to TUIC itself, not Linux TCP sysctl.
+        inbound["congestion_control"] = outbound["congestion_control"] = "bbr"
 
-    if name == "vless-reality":
+    if name in PLAIN_VMESS:
+        if name != "vmess-tcp":
+            add_path_transport("ws" if name == "vmess-ws-plain" else "http", auth, inbound, outbound)
+        return inbound, outbound
+
+    if name in REALITY_PROFILES:
         target = auth["reality_server_name"]
         sid = auth["reality_short_id"]
         if not re.fullmatch(r"(?:[0-9a-fA-F]{2}){1,8}", sid):
             raise ValueError("REALITY short ID 应为 1–8 字节的十六进制值")
-        user["flow"] = outbound["flow"] = "xtls-rprx-vision"
+        if name == "vless-reality":
+            user["flow"] = outbound["flow"] = "xtls-rprx-vision"
         inbound["tls"] = {
             "enabled": True, "server_name": target,
             "reality": {"enabled": True, "handshake": {"server": target, "server_port": 443},
@@ -289,6 +331,10 @@ def build(name, host, port, ca_pem, auth):
             "reality": {"enabled": True, "public_key": auth["reality_public_key"],
                         "short_id": sid},
         }
+        if name == "vless-h2-reality":
+            add_path_transport("http", auth, inbound, outbound)
+            inbound["tls"]["alpn"] = ["h2"]
+            outbound["tls"]["alpn"] = ["h2"]
         return inbound, outbound
 
     if not isinstance(ca_pem, str) or "-----BEGIN CERTIFICATE-----" not in ca_pem:
@@ -306,12 +352,12 @@ def build(name, host, port, ca_pem, auth):
         inbound["tls"]["alpn"] = ["h3"]
         outbound["tls"]["alpn"] = ["h3"]
     transport = {"ws": "ws", "h2": "http", "httpupgrade": "httpupgrade"}.get(name.split("-")[-1])
-    if transport:
-        path = auth["path"]
-        if not re.fullmatch(r"/[A-Za-z0-9/_\-]+", path):
-            raise ValueError("传输路径不正确")
-        inbound["transport"] = {"type": transport, "path": path}
-        outbound["transport"] = {"type": transport, "path": path}
+    if name == "vmess-quic":
+        # sing-box's QUIC transport explicitly requires TLS on both ends.
+        inbound["transport"] = {"type": "quic"}
+        outbound["transport"] = {"type": "quic"}
+    elif transport:
+        add_path_transport(transport, auth, inbound, outbound)
         alpn = "h2" if transport == "http" else "http/1.1"
         inbound["tls"]["alpn"] = [alpn]
         outbound["tls"]["alpn"] = [alpn]
@@ -383,10 +429,20 @@ def share(proto, host, port, auth, server_in, client_out, leaf_fingerprint):
         else:
             userinfo = base64.urlsafe_b64encode((method + ":" + password).encode()).decode().rstrip("=")
         return uri("ss", userinfo)
+    if name in ("socks", "http"):
+        username = param("username")
+        if not username or not password or tls.get("enabled") or (inp.get("tls") or {}).get("enabled"):
+            return ""
+        if name == "socks" and str(out.get("version", "5")) != "5":
+            return ""
+        return uri("socks5" if name == "socks" else "http", pct(username) + ":" + pct(password))
     reality = tls.get("reality") or {}
-    if not pin and not reality.get("enabled"):
+    plain_vmess = name in ("vmess-tcp", "vmess-http", "vmess-ws-plain")
+    if plain_vmess and (tls.get("enabled") or reality.get("enabled")):
+        return ""  # a malformed cleartext profile must never downgrade a TLS service
+    if not plain_vmess and not pin and not reality.get("enabled"):
         return ""
-    if name in ("socks5-tls", "socks-tls", "https", "http-tls", "socks5", "socks", "http"):
+    if name in ("socks5-tls", "socks-tls", "https", "http-tls", "socks5"):
         # These names refer to the manager's *TLS-wrapped* public listener,
         # not to its cleartext loopback stunnel target.
         username = param("username")
@@ -425,16 +481,26 @@ def share(proto, host, port, auth, server_in, client_out, leaf_fingerprint):
         return ""
     tr = out.get("transport") or {}
     typ = tr.get("type", "tcp")
-    if typ not in ("tcp", "ws", "http", "httpupgrade"):
+    if typ not in ("tcp", "ws", "http", "httpupgrade", "quic"):
         return ""
-    q = {"type": typ, "sni": sni}
+    if (name == "vmess-quic" or typ == "quic") and not (
+        name == "vmess-quic" and typ == "quic" and tls.get("enabled") and pin
+    ):
+        return ""
+    # sing-box merges plain HTTP/1.1 header transport into type=http, while
+    # v2ray importers distinguish it from H2 by using TCP + http headerType.
+    q = {"type": "tcp" if name == "vmess-http" else typ}
+    if not plain_vmess:
+        q["sni"] = sni
+    if name == "vmess-http":
+        q["headerType"] = "http"
     if family == "vless":
         q["encryption"] = "none"
         if out.get("flow"):
             q["flow"] = out["flow"]
     elif family == "vmess":
         q["encryption"] = out.get("security", "auto")
-    if typ != "tcp":
+    if typ in ("http", "ws", "httpupgrade"):
         q["path"] = tr.get("path") or "/"
         tr_host = tr.get("host") or (tr.get("headers") or {}).get("Host")
         if isinstance(tr_host, list):
@@ -448,6 +514,8 @@ def share(proto, host, port, auth, server_in, client_out, leaf_fingerprint):
         q.update(security="reality", pbk=key, fp=(tls.get("utls") or {}).get("fingerprint") or "chrome")
         if reality.get("short_id"):
             q["sid"] = reality["short_id"]
+    elif plain_vmess:
+        q["security"] = "none"
     else:
         q.update(security="tls", pcs=pin)
     if alpn:
@@ -457,6 +525,7 @@ MONEY066_EMBEDDED_MODULE_2
 cat >"$STAGE/render.py" <<'MONEY066_EMBEDDED_MODULE_3'
 """@Money_066 | render one systemd-managed proxy node. No network I/O."""
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
@@ -467,7 +536,7 @@ import secrets
 import ssl
 import subprocess
 import tempfile
-from profiles import CHOICES, build, new_auth
+from profiles import CHOICES, REALITY_PROFILES, build, needs_certificate, new_auth
 from shares import share
 
 
@@ -486,9 +555,9 @@ def _json(path, doc):
     _file(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
 
-def _run(argv, stdin=None):
+def _run(argv, stdin=None, *, cwd=None):
     # Never pass passwords on the OS command line or log tool output.
-    p = subprocess.run([str(v) for v in argv], input=stdin, stdout=subprocess.PIPE,
+    p = subprocess.run([str(v) for v in argv], input=stdin, cwd=cwd, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, check=False)
     if p.returncode:
         raise RuntimeError("%s %s 执行失败（退出码 %d）" %
@@ -520,6 +589,7 @@ def _host(host):
 
 
 def _certs(d, host):
+    host = _host(host)
     try:
         ipaddress.ip_address(host)
         san = "IP:" + host
@@ -530,17 +600,29 @@ def _certs(d, host):
         t = Path(tmp)
         ca, cak, key, csr, leaf = (t / i for i in ("ca.pem", "ca.key", "leaf.key", "leaf.csr", "leaf.pem"))
         _run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", cak])
-        _run(["openssl", "req", "-new", "-x509", "-key", cak, "-sha256", "-days", "1825",
-              "-subj", "/CN=@Money_066 App CA", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
-              "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", ca])
+        _run(["openssl", "req", "-new", "-key", cak, "-sha256", "-subj",
+              "/CN=@Money_066 App CA", "-out", t/"ca.csr"])
         _run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key])
         _run(["openssl", "req", "-new", "-key", key, "-subj", "/CN=@Money_066", "-out", csr])
-        ext = t / "leaf.ext"
-        _file(ext, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-                   "extendedKeyUsage=serverAuth\nsubjectAltName=" + san + "\n")
-        _run(["openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", cak,
-              "-set_serial", "0x" + secrets.token_hex(16), "-days", "365", "-sha256",
-              "-extfile", ext, "-out", leaf])
+        # 'openssl ca' accepts explicit validity dates in OpenSSL 1.1.1 and 3.x.
+        # Keep the entire private CA database local to this disposable directory.
+        _file(t/"index.txt", "")
+        _file(t/"serial", "01" + secrets.token_hex(15) + "\n")
+        _file(t/"sign.cnf", "[ca]\ndefault_ca=local\n[local]\ndatabase=index.txt\nserial=serial\n"
+              "new_certs_dir=.\ncertificate=ca.pem\nprivate_key=ca.key\ndefault_md=sha256\n"
+              "policy=names\nunique_subject=no\ncopy_extensions=none\n[names]\ncommonName=supplied\n"
+              "[authority]\nbasicConstraints=critical,CA:TRUE,pathlen:0\n"
+              "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+              "[server]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+              "extendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+              "subjectAltName=" + san + "\n")
+        start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+        stamp = lambda ts: ts.strftime("%Y%m%d%H%M%SZ")
+        sign = ["openssl","ca","-batch","-notext","-config","sign.cnf","-startdate",stamp(start)]
+        _run(sign + ["-selfsign","-extensions","authority","-in","ca.csr","-out","ca.pem",
+                     "-enddate",stamp(start + timedelta(days=1825))], cwd=t)
+        _run(sign + ["-extensions","server","-in","leaf.csr","-out","leaf.pem",
+                     "-enddate",stamp(start + timedelta(days=365))], cwd=t)
         _run(["openssl", "verify", "-CAfile", ca, "-purpose", "sslserver",
               "-verify_ip" if san.startswith("IP:") else "-verify_hostname", host, leaf])
         ca_pem = ca.read_text(encoding="ascii")
@@ -597,9 +679,9 @@ def render(node_dir, proto, host, port, listen, backport, reality_name, core):
     auth = new_auth()
     auth.update(listen=listen, cert_path=str(d / "server.pem"), key_path=str(d / "server.key"),
                 username=BRAND)
-    need_cert = not (proto.startswith("shadowsocks") or proto == "vless-reality")
+    need_cert = needs_certificate(proto)
     ca, fp = _certs(d, host) if need_cert else ("", "")
-    if proto == "vless-reality":
+    if proto in REALITY_PROFILES:
         target = _host(reality_name)
         raw = _run([core, "generate", "reality-keypair"]).decode("ascii")
         keys = dict(re.findall(r"(?im)^\s*(PrivateKey|PublicKey)\s*:\s*([A-Za-z0-9_-]{43})\s*$", raw))
@@ -672,12 +754,13 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
 
-from profiles import CHOICES
+from profiles import CHOICES, REALITY_PROFILES
 from render import render
 from terminal_ui import DOCS, display_name, menu_number, node_card, paint, read_share, timestamp_log, title_line
 
@@ -688,10 +771,29 @@ LIB = Path("/opt/money066")
 CORE = LIB / "sing-box"
 CHOICES = dict(CHOICES, **{"socks5-tls": ("SOCKS5 over TLS", "tcp"), "https": ("HTTP 代理 / TLS", "tcp")})
 
-def protocols():
-    print(title_line("请选择协议"))
-    for n, (p, (label, net)) in enumerate(CHOICES.items(), 1):
-        print(f"{menu_number(n, len(CHOICES))}{label}  [{net.upper()}]  {p}")
+PROTOCOL_MENU = (
+    ("TUIC","tuic"), ("Trojan","trojan"), ("Hysteria2","hysteria2"),
+    ("VMess-WS","vmess-ws-plain"), ("VMess-TCP","vmess-tcp"), ("VMess-HTTP","vmess-http"),
+    ("VMess-QUIC","vmess-quic"), ("Shadowsocks","shadowsocks"),
+    ("VMess-H2-TLS","vmess-h2"), ("VMess-WS-TLS","vmess-ws"),
+    ("VLESS-H2-TLS","vless-h2"), ("VLESS-WS-TLS","vless-ws"),
+    ("Trojan-H2-TLS","trojan-h2"), ("Trojan-WS-TLS","trojan-ws"),
+    ("VMess-HTTPUpgrade-TLS","vmess-httpupgrade"), ("VLESS-HTTPUpgrade-TLS","vless-httpupgrade"),
+    ("Trojan-HTTPUpgrade-TLS","trojan-httpupgrade"), ("VLESS-REALITY","vless-reality"),
+    ("VLESS-HTTP2-REALITY","vless-h2-reality"), ("AnyTLS","anytls"), ("Socks","socks"),
+    ("HTTP","http"),
+)
+MENU_LABEL = {key: label for label, key in PROTOCOL_MENU}
+
+def protocols(detailed=False):
+    if detailed:
+        for key,(label,net) in CHOICES.items():
+            cli="socks-plain" if key=="socks" else key
+            print(f"sb add {cli:<20} {MENU_LABEL.get(key,label)}  [{net.upper()}]")
+        return
+    print("请选择协议:\n")
+    for i,(label,_) in enumerate(PROTOCOL_MENU,1):
+        print(menu_number(i, len(PROTOCOL_MENU)) + label)
 
 def cmd(*args, check=True, quiet=False):
     return subprocess.run(list(map(str, args)), check=check, **(
@@ -718,7 +820,7 @@ def location(node, existing=True):
 
 def meta(d): return json.loads((d/"node.json").read_text())
 def nodes():
-    return sorted(d for d in NODES.iterdir() if d.is_dir() and not d.is_symlink() and (d/"node.json").is_file())
+    return sorted(d for d in NODES.iterdir() if not d.name.startswith(".") and d.is_dir() and not d.is_symlink() and (d/"node.json").is_file())
 def units(node):
     return [f"money066@{node}.service"] + ([f"money066-tls@{node}.service"] if node.startswith("socks5-tls-") else [])
 
@@ -742,8 +844,8 @@ def add(proto, host, port, reality=None, first_install=False, *, _already_locked
     host=validate_host(host); port=int(port)
     if not 1<=port<=65535: raise ValueError("端口必须在 1–65535")
     listen="::" if ":" in host else "0.0.0.0"
-    if proto=="vless-reality":
-        if not reality: raise ValueError("REALITY 需要 --reality-name 指定你可使用的 TLS 1.3 握手域名")
+    if proto in REALITY_PROFILES:
+        reality = reality or os.environ.get("MONEY066_REALITY_NAME") or "www.cloudflare.com"
         reality=validate_host(reality)
         if ":" in reality or re.fullmatch(r"[0-9.]+",reality) or "." not in reality: raise ValueError("握手目标需使用域名")
     node=f"{proto}-{port}"; d=location(node,False); net=CHOICES[proto][1]
@@ -901,16 +1003,58 @@ def listing():
         m=meta(d); active=all(cmd("systemctl","is-active","--quiet",u,check=False)==0 for u in units(d.name))
         print(f'{d.name:28} {m["host"]}:{m["port"]}  {"运行中" if active else "已停止/异常"}')
 
+def checked_managed_files(d):
+    from maintenance import NODE_FILES
+    if d.is_symlink() or d.parent.resolve()!=NODES.resolve() or d.resolve()!=NODES.resolve()/d.name:
+        raise ValueError("节点目录路径异常")
+    if not (d/"node.json").is_file() or (d/"node.json").is_symlink():
+        raise ValueError("缺少受管节点标记")
+    data=meta(d)
+    if d.name!=f"{data['proto']}-{data['port']}" or data["proto"] not in CHOICES:
+        raise ValueError("节点名称与配置不一致")
+    if any(f.name not in NODE_FILES or f.is_symlink() or not f.is_file() for f in d.iterdir()):
+        raise ValueError("节点目录内有非本工具的文件，已保留，请先移出后重试")
+
 def remove(node,yes=False):
     with lock():
-        d=location(node)
-        if not yes and input(f"输入节点 ID {node} 确认删除（回车取消）：").strip()!=node:
-            print("已取消"); return
-        for u in reversed(units(node)): cmd("systemctl","disable","--now",u)
-        shutil.rmtree(d)
-    print("已删除节点："+node)
+        d=location(node); checked_managed_files(d); label=card_name(d)
+        if not yes:
+            print("\n是否删除配置文件？ "+label)
+            try: answer=input("按 Enter 回车键继续，或按 Ctrl+C 取消：")
+            except (EOFError, KeyboardInterrupt):print("\n已取消");return
+            if answer!="":print("已取消");return
+        us=units(node)
+        active={u:cmd("systemctl","is-active","--quiet",u,check=False)==0 for u in us}
+        enabled={u:cmd("systemctl","is-enabled","--quiet",u,check=False)==0 for u in us}
+        tomb=Path(tempfile.mkdtemp(prefix=".removed-",dir=ROOT))
+        try:
+            for u in reversed(us):
+                cmd("systemctl","disable","--now",u)
+                if (cmd("systemctl","is-active","--quiet",u,check=False)==0 or
+                    cmd("systemctl","is-enabled","--quiet",u,check=False)==0):
+                    raise RuntimeError("节点服务仍在运行或仍为开机启用："+u)
+            d.rename(tomb/"node")
+        except BaseException:
+            if not d.exists() and (tomb/"node").exists(): (tomb/"node").rename(d)
+            failed=[]
+            for u in us:
+                if enabled[u] and cmd("systemctl","enable",u,check=False):failed.append(u)
+                if active[u] and cmd("systemctl","start",u,check=False):failed.append(u)
+            tomb.rmdir()
+            if failed:raise RuntimeError("配置已保留，请检查服务状态："+", ".join(failed))
+            raise
+        try:shutil.rmtree(tomb)
+        except OSError as exc:raise RuntimeError(f"节点已停用并移出清单；残留文件在 {tomb}，请手动检查") from exc
+    print("已删除: "+label)
+
+def delete_dialog(pattern=None,yes=False):
+    node=select_config(pattern,always=True)
+    if node:remove(node,yes)
 
 def export(node):
+    with lock(): _export_locked(node)
+
+def _export_locked(node):
     d=location(node); m=meta(d); target=d/"client-export.tar.gz"; tmp=d/".export.tmp"
     try:
         _, pin, skip = read_share(d, m["proto"])
@@ -934,10 +1078,12 @@ def export(node):
     print("客户端压缩包（内含连接凭据）："+str(target))
 
 def print_url(node):
-    d = location(node)
-    print(read_share(d, meta(d)["proto"])[0])
+    with lock():
+        d = location(node)
+        print(read_share(d, meta(d)["proto"])[0])
 
 ALIASES={"hy":"hysteria2","hy2":"hysteria2","r":"vless-reality","reality":"vless-reality",
+         "socks-plain":"socks","socks5-plain":"socks","trojan-tls":"trojan","vless-http2-reality":"vless-h2-reality",
          "ss":"shadowsocks","ss2022":"shadowsocks-2022","socks":"socks5-tls","socks5":"socks5-tls",
          "wss":"vmess-ws","h2":"vmess-h2","hu":"vmess-httpupgrade","vws":"vless-ws","vh2":"vless-h2",
          "vhu":"vless-httpupgrade","tws":"trojan-ws","th2":"trojan-h2","thu":"trojan-httpupgrade"}
@@ -957,48 +1103,71 @@ def pick(pattern=None):
     if not s.isdigit() or not 1<=int(s)<=len(ds): raise ValueError("编号无效")
     return ds[int(s)-1].name
 
-def add_dialog(selected=None, host=None, port_hint=None, reality_hint=None, first_install=False):
+def _selection(value):
+    nums = []
+    for s in value.replace("，",",").split(","):
+        token=s.strip()
+        if (token.startswith("（") and token.endswith("）")) or (token.startswith("(") and token.endswith(")")):
+            token=token[1:-1].strip()
+        if not re.fullmatch(r"[0-9]{1,2}",token) or not 1<=int(token)<=len(PROTOCOL_MENU):
+            raise ValueError("协议编号无效")
+        if int(token) not in nums:nums.append(int(token))
+    return nums
+
+def add_public_host():
+    if "MONEY066_PUBLIC_IP" in os.environ:return discover_public_ip()
+    existing=list(dict.fromkeys(meta(d)["host"] for d in nodes()))
+    if len(existing)==1:return validate_host(existing[0])
+    return discover_public_ip()
+
+def port_for(proto, raw):
+    raw=str(raw).strip()
+    if raw and (not re.fullmatch(r"[0-9]{1,5}",raw) or not 1<=int(raw)<=65535):
+        raise ValueError("请输入 1–65535 之间的端口")
+    net=CHOICES[proto][1]; assigned=[meta(d) for d in nodes()]
+    transport=set(net.split("+"))
+    for _ in range(1 if raw else 64):
+        port=int(raw) if raw else 20000+secrets.randbelow(30000)
+        if not any((m["port"]==port and transport.intersection(CHOICES[m["proto"]][1].split("+"))) or
+                   (m.get("backport")==port and "tcp" in transport) for m in assigned):
+            yield port
+
+def add_dialog(selected=None, host=None, port_hint=None, reality_hint=None):
     if selected:
         if selected not in CHOICES: raise ValueError("未知协议；用 sb protocols 查看")
-        nums=[list(CHOICES).index(selected)+1]
+        requested=[selected]
     else:
         protocols()
-        prompt=("；回车默认 Hysteria2" if first_install else "；回车返回")
-        raw=input(f"请选择 [1-{len(CHOICES)}]（可用逗号多选{prompt}）:").strip()
-        if not raw and first_install:raw=str(list(CHOICES).index("hysteria2")+1)
-        if not raw:return
-        nums=[int(n.strip()) for n in raw.replace("，",",").split(",")]
-    if not all(1<=n<=len(CHOICES) for n in nums):raise ValueError("协议编号超出范围")
-    if not host:
-        current=list(dict.fromkeys(meta(d)["host"] for d in nodes()))
-        hint=current[0] if len(current)==1 else ""
-        if not hint and not current and shutil.which("ip"):
+        print()
+        while True:
+            raw=input(f"请选择 [1-{len(PROTOCOL_MENU)}]:").strip()
+            if raw in ("","q","0"):return
             try:
-                device=json.loads(subprocess.check_output(["ip","-j","addr","show","scope","global"],timeout=4,text=True))
-                addr=[str(ipaddress.ip_address(x["local"])) for iface in device for x in iface.get("addr_info",[])
-                      if ipaddress.ip_address(x["local"]).is_global]
-                preferred=[x for x in addr if ":" not in x] or addr
-                if len(set(preferred))==1:hint=preferred[0]
-            except (OSError,ValueError,KeyError,subprocess.SubprocessError):pass
-        host=hint if selected and hint else input("客户端连接的公网 IPv4/IPv6 或域名"+(" ["+hint+"]" if hint else "")+"：").strip() or hint
-    host=validate_host(host)
-    for n in dict.fromkeys(nums):
-        p=list(CHOICES)[n-1]
-        net=CHOICES[p][1]; bind="::" if ":" in host else "0.0.0.0"
-        assigned=[meta(d) for d in nodes()]
-        first={"https":8443,"socks5-tls":1081,"shadowsocks":8388,"shadowsocks-2022":8389}.get(p,443)
-        guess=None
-        for candidate in [first]+[20000+secrets.randbelow(30000) for _ in range(64)]:
-            if any((m["port"]==candidate and set(net.split("+")) & set(CHOICES[m["proto"]][1].split("+"))) or
-                   (m.get("backport")==candidate and "tcp" in net) for m in assigned): continue
-            try: available(bind,candidate,net)
-            except OSError: continue
-            guess=candidate; break
-        port=port_hint or (guess if selected and guess else input(f"{p} 的公网端口"+(f" [回车使用 {guess}]" if guess else "")+"：").strip() or guess)
-        if not port:raise ValueError("需要输入空闲公网端口")
-        reality=(reality_hint or input("REALITY 握手目标域名（支持 TLS 1.3）：").strip()) if p=="vless-reality" else None
-        add(p,host,port,reality,first_install=first_install)
-        first_install=False
+                requested=[PROTOCOL_MENU[n-1][1] for n in _selection(raw)]; break
+            except ValueError as e: print(e)
+    for p in requested:
+        print("选择: "+MENU_LABEL.get(p,display_name(p))); print()
+        while True:
+            typed=input("请输入端口:").strip() if port_hint is None else str(port_hint)
+            if typed.lower()=="q":return
+            if typed and (not re.fullmatch(r"[0-9]{1,5}",typed) or not 1<=int(typed)<=65535):
+                if port_hint is not None: raise ValueError("端口必须为 1–65535")
+                print("请输入 1–65535 之间的端口"); continue
+            if not host:host=add_public_host()
+            host=validate_host(host)
+            bind="::" if ":" in host else "0.0.0.0"
+            for port in port_for(p, typed):
+                try: available(bind,port,CHOICES[p][1])
+                except OSError as exc:
+                    if exc.errno!=errno.EADDRINUSE:raise
+                    continue
+                break
+            else:
+                if port_hint is not None:raise ValueError("所选端口已占用")
+                print("端口已占用，请换一个端口");continue
+            print("使用: "+str(port), flush=True)
+            add(p,host,port,reality_hint)
+            break
 
 def change_port(node,newport):
     """Prepare + validate a sibling instance with the same credentials before retiring the old one."""
@@ -1006,6 +1175,7 @@ def change_port(node,newport):
     if not 1<=newport<=65535:raise ValueError("端口范围 1–65535")
     with lock():
         old=location(node); m=meta(old); proto=m["proto"]; oldport=m["port"]; net=CHOICES[proto][1]
+        checked_managed_files(old)
         if oldport==newport:print("端口未变。");return
         ident=f"{proto}-{newport}"; dst=location(ident,False)
         if dst.exists():raise ValueError("新节点 ID 已存在")
@@ -1052,6 +1222,7 @@ def change_port(node,newport):
             share=dst/"share.txt"; parts=urlsplit(share.read_text().strip()); left,colon,last=parts.netloc.rpartition(":")
             if not colon or last!=str(oldport):raise ValueError("分享链接与当前端口不匹配")
             share.write_text(urlunsplit(parts._replace(netloc=left+":"+str(newport)))+"\n")
+            read_share(dst,proto)
             os.chown(dst,0,old.stat().st_gid); dst.chmod(0o750)
             cmd(CORE,"check","-c",dst/"server.json")
             if m["client"]=="client.json":cmd(CORE,"check","-c",dst/m["client"])
@@ -1086,8 +1257,9 @@ def change_port(node,newport):
 def bbr(action):
     cmd(sys.executable,LIB/"bbr.py",action)
 
-VERSION = "1.2.0"
+VERSION = "1.4.0"
 OPTIONS = ("添加配置","更改配置","查看配置","删除配置","运行管理","更新","卸载","帮助","其他")
+FIELD_LABELS = {"protocol":"更改协议","port":"更改端口","password":"更改密码","uuid":"更改 UUID"}
 
 def choose(labels, ask="请选择", main=False):
     for i, label in enumerate(labels,1):
@@ -1101,6 +1273,78 @@ def choose(labels, ask="请选择", main=False):
             i=int(val); print("选择: "+labels[i-1]); return i
         print("请输入菜单中的编号；回车退出。")
 
+def card_name(d):
+    data=meta(d)
+    return f"{display_name(data['proto'])}-{data['port']}.json"
+
+def select_config(pattern=None, always=False):
+    ds=nodes()
+    if not ds:print("暂无节点");return None
+    if pattern:
+        text=pattern.strip().lower()
+        for d in ds:
+            if text in (d.name.lower(),card_name(d).lower()):return d.name
+        text=ALIASES.get(text,text)
+        ds=[d for d in ds if text in d.name.lower()]
+        if not ds:raise ValueError("未找到匹配的配置")
+    if len(ds)==1 and (not always or pattern):return ds[0].name
+    print("\n请选择配置:\n")
+    i=choose([card_name(d) for d in ds])
+    return ds[i-1].name if i else None
+
+def view_config(pattern=None):
+    node=select_config(pattern)
+    if node:
+        with lock():
+            show(node)
+
+def change_dialog(pattern=None,field=None,value=None):
+    from auth_fields import editable_fields
+    from config_change import change_auth,change_protocol
+    node=select_config(pattern,always=True)
+    if not node:return
+    current=meta(location(node)); proto=current["proto"]
+    fields=("protocol","port",*editable_fields(proto))
+    if field is None:
+        print("\n请选择更改:\n")
+        n=choose([FIELD_LABELS[key] for key in fields])
+        if not n:return
+        field=fields[n-1]
+    if field not in fields:raise ValueError(f"{display_name(proto)} 没有此配置项")
+    if field=="port":
+        if value is None:value=input("请输入新端口（回车取消）:").strip()
+        if value=="":return
+        if not re.fullmatch(r"[0-9]{1,5}",str(value)) or not 1<=int(value)<=65535:raise ValueError("端口必须在 1–65535")
+        change_port(node,int(value));return
+    if field=="protocol":
+        interactive=value is None
+        if interactive:
+            print("\n请选择协议:\n")
+            n=choose([label for label,_ in PROTOCOL_MENU])
+            if not n:return
+            target=PROTOCOL_MENU[n-1][1]
+        else:
+            typed=str(value).strip().lower()
+            target=ALIASES.get(typed,typed)
+        if target not in CHOICES:raise ValueError("未知协议；用 sb protocols --all 查看")
+        if target==proto:print("协议未变。");return
+        if interactive:
+            ans=input("将保留地址和端口，生成新协议的凭据和链接。继续？[y/N]:").strip().lower()
+            if ans not in ("y","yes"):print("已取消");return
+        changed=change_protocol(sys.modules[__name__],node,target)
+    else:
+        if value is None:
+            what="密码" if field=="password" else "UUID"
+            prompt=f"请输入新{what}（auto 自动生成，回车取消）:"
+            if field=="password" and sys.stdin.isatty():
+                from getpass import getpass
+                value=getpass(prompt)
+            else:value=input(prompt)
+        if value=="":return
+        changed=change_auth(sys.modules[__name__],node,field,value)
+    print("配置已更新，请重新导入节点链接。")
+    show(changed)
+
 def core_line():
     try:
         top=subprocess.check_output([str(CORE),"version"],timeout=3,stderr=subprocess.DEVNULL,text=True).splitlines()[0]
@@ -1113,9 +1357,11 @@ def core_line():
 
 def help_page():
     print(title_line("常用命令"))
-    for k,v in (("sb","主菜单"),("sb add","添加配置"),("sb change","更改端口"),("sb info","查看配置"),
+    for k,v in (("sb","主菜单"),("sb add","添加配置"),("sb change","更改配置"),("sb info","查看配置"),
                 ("sb del","删除配置"),("sb url","仅打印链接"),("sb status","查看状态"),("sb export","导出客户端"),
-                ("sb bbr","开启 TCP BBR")):
+                ("sb start","启动节点"),("sb stop","停止节点"),("sb restart","重启节点"),
+                ("sb test","检查配置"),("sb log","查看日志"),("sb protocols","协议清单"),
+                ("sb bbr","开启 TCP BBR"),("sb bbr status","查看 TCP BBR 状态")):
         print(f"  {k:<12} {v}")
     print("文档 (doc):", DOCS)
 
@@ -1124,20 +1370,22 @@ def menu():
     print(core_line()); print("文档 (doc):",paint(DOCS,"link")); print()
     op=choose(OPTIONS)
     if op==1:add_dialog()
-    elif op==2:
-        node=pick(); port=input("输入新公网端口；回车取消：").strip()
-        if port: change_port(node,port)
-    elif op==3:show(pick())
-    elif op==4:remove(pick())
+    elif op==2:change_dialog()
+    elif op==3:view_config()
+    elif op==4:delete_dialog()
     elif op==5:
-        options=("查看状态","启动节点","停止节点","重启节点","查看日志","检查配置")
-        n=choose(options)
-        if n==1:listing()
-        elif n in (2,3,4): service(("start","stop","restart")[n-2],pick())
-        elif n==5:
-            u=units(pick()); cmd("journalctl",*(t for i in u for t in ("-u",i)),"--no-pager","-n","100")
-        elif n==6:
-            d=location(pick());cmd(CORE,"check","-c",d/"server.json"); print("配置检查通过。")
+        print("\n请选择运行操作:\n")
+        n=choose(("启动","停止","重启","查看状态","查看日志","检查配置"))
+        if n==4:listing()
+        elif n:
+            node=select_config()
+            if node is None:return
+            if n in (1,2,3):
+                service(("start","stop","restart")[n-1],node)
+                print("运行管理执行: "+("启动","停止","重启")[n-1]+" "+card_name(location(node)))
+            elif n==5:
+                u=units(node); cmd("journalctl",*(t for i in u for t in ("-u",i)),"--no-pager","-n","100")
+            elif n==6:check_node(location(node))
     elif op==6:
         from maintenance import update_core
         if input("检查并更新 sing-box 内核？[y/N]:").strip().lower()=="y":update_core()
@@ -1149,18 +1397,38 @@ def menu():
     elif op==9:
         n=choose(("查看 TCP BBR","开启 TCP BBR","恢复 BBR 原设置","导出客户端配置","查看分享链接"))
         if n in (1,2,3):bbr(("status","on","off")[n-1])
-        elif n==4:export(pick())
-        elif n==5:print_url(pick())
+        elif n in (4,5):
+            node=select_config()
+            if node:(export if n==4 else print_url)(node)
 
 def service(action,node):
-    location(node); us=units(node)
-    for u in (us[::-1] if action=="stop" else us): cmd("systemctl",action,u)
+    with lock():
+        location(node); us=units(node)
+        for u in (us[::-1] if action=="stop" else us):cmd("systemctl",action,u)
+        if action!="stop":time.sleep(1)
+        for u in us:
+            up=cmd("systemctl","is-active","--quiet",u,check=False)==0
+            if up!=(action!="stop"):raise RuntimeError("服务未达到预期状态："+u)
+
+def check_node(d):
+    with lock():
+        data=meta(d)
+        cmd(CORE,"check","-c",d/"server.json")
+        if data["client"]=="client.json":cmd(CORE,"check","-c",d/"client.json")
+        elif data["client"]=="client.yaml":
+            c=json.loads((d/"client.yaml").read_text(encoding="utf-8"))["proxies"][0]
+            if c.get("port")!=data["port"] or c.get("server")!=data["host"] or not c.get("tls"):
+                raise ValueError("SOCKS5-TLS 客户端配置与节点不一致")
+        else:raise ValueError("未知客户端配置")
+        read_share(d,data["proto"])
+        print(f"{card_name(d)} 配置通过校验")
 
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(prog=BRAND,description="可选协议的节点管理器")
     sp=parser.add_subparsers(dest="action")
-    for a in ("protocols","list","menu","setup"):sp.add_parser(a)
+    for a in ("list","menu","setup"):sp.add_parser(a)
+    sp.add_parser("protocols").add_argument("--all",action="store_true")
     sp.add_parser("help",aliases=["h"])
     addp=sp.add_parser("add",aliases=["a"]); addp.add_argument("protocol",nargs="?")
     addp.add_argument("host_or_port",nargs="?"); addp.add_argument("port",nargs="?",type=int)
@@ -1169,14 +1437,16 @@ def main():
                      ("start",[]),("stop",[]),("restart",[]),("status",["s"]),("change",["c"])):
         p=sp.add_parser(a,aliases=shorts);p.add_argument("id",nargs="?")
         if a=="del":p.add_argument("--yes",action="store_true")
-        if a=="change":p.add_argument("field",choices=["port"],nargs="?");p.add_argument("new_port",nargs="?",type=int)
+        if a=="change":
+            p.add_argument("field",choices=FIELD_LABELS,nargs="?")
+            p.add_argument("value",nargs="?")
     p=sp.add_parser("port");p.add_argument("id",nargs="?");p.add_argument("new_port",nargs="?",type=int)
     sp.add_parser("version",aliases=["v"])
     sp.add_parser("bbr").add_argument("mode",choices=["on","off","status"],nargs="?",default="on")
     args=parser.parse_args()
     act={"a":"add","c":"change","i":"info","show":"info","d":"del","remove":"del","s":"status","h":"help","v":"version","t":"test"}.get(args.action,args.action)
-    if act=="help":parser.print_help();return
-    if act=="protocols": protocols(); return
+    if act=="help":help_page();print();parser.print_help();return
+    if act=="protocols": protocols(args.all); return
     if act=="version":cmd(CORE,"version");return
     if os.geteuid()!=0: raise RuntimeError("请使用 sudo 或 root")
     if act=="setup":auto_setup()
@@ -1190,10 +1460,10 @@ def main():
             port=int(host);host=None
         if p and host and port:add(p,host,port,args.reality_name)
         else:add_dialog(p,host,port,args.reality_name)
-    elif act=="info":show(pick(args.id))
+    elif act=="info":view_config(args.id)
     elif act=="url":print_url(pick(args.id))
     elif act=="export":export(pick(args.id))
-    elif act=="del":remove(pick(args.id),args.yes)
+    elif act=="del":delete_dialog(args.id,args.yes)
     elif act=="status":
         if not args.id:listing()
         else:
@@ -1204,15 +1474,9 @@ def main():
     elif act=="test":
         ds=[location(pick(args.id))] if args.id else nodes()
         if not ds:print("暂无节点");return
-        for d in ds:
-            cmd(CORE,"check","-c",d/"server.json")
-            if (d/"client.json").exists():cmd(CORE,"check","-c",d/"client.json")
-            print(f"{d.name} 配置通过校验")
-    elif act in ("change","port"):
-        selected=pick(args.id)
-        print("可修改：公网端口（证书与认证信息保持不变）。")
-        port=args.new_port if args.new_port is not None else input("输入新公网端口；回车取消：").strip()
-        if port!="":change_port(selected,port)
+        for d in ds:check_node(d)
+    elif act=="change":change_dialog(args.id,args.field,args.value)
+    elif act=="port":change_dialog(args.id,"port",args.new_port)
     elif act=="bbr":bbr(args.mode)
     else:
         if args.id:service(act,pick(args.id))
@@ -1487,6 +1751,12 @@ def menu_number(number, total):
 
 
 def display_name(proto):
+    explicit = {"socks": "Socks", "http": "HTTP", "trojan": "Trojan", "trojan-tls": "Trojan",
+                "vmess-ws-plain": "VMess-WS", "vmess-tcp": "VMess-TCP",
+                "vmess-http": "VMess-HTTP", "vmess-quic": "VMess-QUIC",
+                "vless-h2-reality": "VLESS-HTTP2-REALITY"}
+    if proto in explicit:
+        return explicit[proto]
     base, _, variant = str(proto).partition("-")
     label = _NAMES.get(base, base)
     return label + ("-" + _VARIANTS.get(variant, variant) if variant else "")
@@ -1577,9 +1847,16 @@ def node_card(d, metadata, first_install=False):
     field("密码 (password)", c.get("password"))
     field("加密方式 (encryption)", c.get("method") or c.get("security"))
     field("流控 (flow)", c.get("flow"))
+    if proto == "tuic":
+        field("拥塞控制算法 (congestion_control)", c.get("congestion_control"))
     tr = c.get("transport") or {}
     if tr or proto.startswith(("vmess", "vless", "trojan")):
-        field("传输协议 (network)", "h2" if tr.get("type") == "http" else tr.get("type", "tcp"))
+        network = tr.get("type", "tcp")
+        if network == "http":
+            network = "h2" if tls_on else "http/1.1"
+        field("传输协议 (network)", network)
+    elif proto in ("socks", "http"):
+        field("传输协议 (network)", "tcp")
     field("路径 (path)", tr.get("path"))
     if tls_on:
         field("传输层安全 (TLS)", "reality" if reality.get("enabled") else "tls")
@@ -1605,6 +1882,16 @@ def node_card(d, metadata, first_install=False):
                 validation += "；分享链接：true，仅信任固定指纹"
             field("跳过证书验证 (allowInsecure)", validation)
             field("证书指纹 (SHA-256)", cert_pin or None)
+    if not tls_on and proto in ("socks","http","vmess-ws-plain","vmess-tcp","vmess-http"):
+        field("传输层安全 (TLS)", "none")
+    if proto == "vmess-quic":
+        print("导入提示：客户端须支持 V2Ray QUIC 和证书校验；建议用 sb export 导出 sing-box 的 client.json。")
+    elif proto == "vmess-http":
+        print("导入提示：此配置使用 HTTP/1.1（无外层 TLS），非 H2；客户端未保留 HTTP 传输时请用 sb export。")
+    elif proto == "socks":
+        print("连接方式：选择 SOCKS5 并填写上方账号密码；此入口不使用 TLS。")
+    elif proto == "http":
+        print("连接方式：选择 HTTP 代理并填写上方账号密码；此入口不使用 TLS。")
     if first_install:
         print()
         print(paint("警告!", "warning"), "首次安装请查看脚本帮助文档：", paint(DOCS, "link"), sep=" ")
@@ -1639,7 +1926,7 @@ SIGN = "# Managed by @Money_066 (installer v1)"
 MARK = ".money066-managed-v1"
 TEMPLATES = ("money066@.service", "money066-tls@.service")
 MODULES = ("bootstrap.py", "profiles.py", "shares.py", "render.py", "manage.py", "bbr.py",
-           "terminal_ui.py", "maintenance.py")
+           "terminal_ui.py", "maintenance.py", "auth_fields.py", "config_change.py")
 NODE_FILES = ("node.json", "server.json", "server.key", "server.pem", "ca.pem", "share.txt",
               "client.json", "client.yaml", "client-export.tar.gz", "stunnel.conf")
 
@@ -1794,6 +2081,436 @@ def uninstall():
     print("卸载完成。未卸载共享软件包，未调整 SSH / 防火墙。")
     return True
 MONEY066_EMBEDDED_MODULE_7
+cat >"$STAGE/auth_fields.py" <<'MONEY066_EMBEDDED_MODULE_8'
+"""Rotate one managed credential in a PRIVATE staging copy; never restart services."""
+import base64
+import binascii
+import json
+import os
+import re
+import secrets
+import stat
+import unicodedata
+import uuid
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from profiles import CHOICES, needs_certificate
+from shares import share
+from terminal_ui import _cert_pin, read_share
+
+_EXTRA = ("https", "socks5-tls")
+
+
+def editable_fields(proto):
+    """Order is the order shown in the change menu after protocol and port."""
+    if proto not in CHOICES and proto not in _EXTRA:
+        raise ValueError("未知的节点协议")
+    if proto == "tuic":
+        return ("password", "uuid")
+    if proto.startswith(("vmess-", "vless-")):
+        return ("uuid",)
+    return ("password",)
+
+
+def credential_value(proto, field, value):
+    if field not in editable_fields(proto):
+        raise ValueError("该协议没有所选凭据字段")
+    if value == "auto":
+        if field == "uuid":
+            return str(uuid.uuid4())
+        if proto == "shadowsocks-2022":
+            return base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        return secrets.token_urlsafe(32)
+    if not isinstance(value, str) or not value or value.isspace():
+        raise ValueError("凭据不能为空")
+    if any(unicodedata.category(c) in ("Cc","Cf","Cs","Zl","Zp") for c in value):
+        raise ValueError("凭据中含控制字符或换行符")
+    if field == "uuid":
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+            raise ValueError("UUID 应为 8-4-4-4-12 格式")
+        parsed = uuid.UUID(value)
+        if not parsed.int:
+            raise ValueError("UUID 不可全部为零")
+        return str(parsed)
+    if len(value.encode("utf-8")) > 255:
+        raise ValueError("密码过长；最多 255 个 UTF-8 字节")
+    if proto == "shadowsocks-2022":
+        try:
+            raw = base64.b64decode(value.encode("ascii"), validate=True)
+        except (UnicodeError, ValueError, binascii.Error):
+            raw = b""
+        if len(raw) != 16 or base64.b64encode(raw).decode("ascii") != value:
+            raise ValueError("Shadowsocks-2022 需要 16 字节密钥的标准 Base64 编码，可输入 auto 生成")
+    return value
+
+
+def _regular(path):
+    if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_nlink != 1:
+        raise ValueError("暂存配置必须是独立的普通文件")
+    return path
+
+
+def _one(items):
+    matches = list(items)
+    if len(matches) != 1:
+        raise ValueError("原配置里没有唯一匹配的节点或账号，未修改")
+    return matches[0]
+
+
+def materialize_auth(d, meta, field, value):
+    """Change only the chosen account field and URI userinfo in a staged node.
+
+    Caller holds the node lock, supplies private COPY (not hardlinks), checks
+    staged files and commits or discards the staging directory as a unit.
+    """
+    d = Path(d)
+    if not d.is_dir() or d.is_symlink():
+        raise ValueError("无效暂存目录")
+    proto = meta["proto"]
+    new = credential_value(proto, field, value)
+    mihomo = proto == "socks5-tls"
+    client_name = "client.yaml" if mihomo else "client.json"
+    if meta.get("client") != client_name:
+        raise ValueError("客户端配置格式与节点类型不一致")
+    server_file = _regular(d / "server.json")
+    client_file = _regular(d / client_name)
+    link_file = _regular(d / "share.txt")
+    server = json.loads(server_file.read_text(encoding="utf-8"))
+    # The generated Mihomo YAML always uses the JSON subset.
+    client = json.loads(client_file.read_text(encoding="utf-8"))
+    kind = {"https":"http","socks5-tls":"socks"}.get(proto, proto.split("-")[0])
+    inp = _one(x for x in server["inbounds"] if x.get("type") == kind and
+               x.get("listen_port") == (meta["backport"] if mihomo else meta["port"]))
+    out = _one(x for x in client["proxies" if mihomo else "outbounds"]
+               if x.get("type") == ("socks5" if mihomo else kind) and
+               x.get("server") == meta["host"] and x.get("port" if mihomo else "server_port") == meta["port"])
+    fields = editable_fields(proto)
+    if any(not isinstance(out.get(k), str) or not out[k] for k in fields):
+        raise ValueError("客户端缺少原有的认证信息")
+    if kind == "shadowsocks":
+        record = inp
+        if inp.get("method") != out.get("method") or inp.get(field) != out[field]:
+            raise ValueError("Shadowsocks 客户端和服务端的原始凭据不一致")
+    else:
+        keys = fields + (("username",) if kind in ("socks","http") else ())
+        record = _one(u for u in inp["users"] if all(k in out and u.get(k) == out[k] for k in keys))
+    if new == out[field]:
+        raise ValueError("输入值与原凭据相同，未修改")
+    uri, _, _ = read_share(d, proto)
+    old_parts = urlsplit(uri)
+    pin = _cert_pin(d) if needs_certificate(proto) else ""
+    if needs_certificate(proto):
+        params = parse_qs(old_parts.query, keep_blank_values=True)
+        pins = params.get("pinSHA256", []) + params.get("pcs", [])
+        if not pin or len(pins) != 1 or pins[0].replace(":", "").upper() != pin:
+            raise ValueError("原分享链接的证书指纹与节点不一致")
+
+    def userinfo():
+        # For the TLS SOCKS wrapper the in-memory sing-box and Mihomo wire
+        # structures differ. Feed the share writer a normalized TLS object.
+        normalized = out if not mihomo else dict(out, tls={"enabled": True,
+                                                           "server_name": out.get("servername") or meta["host"]})
+        link = share(proto, meta["host"], meta["port"], {}, inp, normalized, pin)
+        if not link:
+            raise ValueError("该节点未能生成包含认证信息的分享链接")
+        parts = urlsplit(link)
+        left, sep, endpoint = parts.netloc.rpartition("@")
+        if not sep or parts.scheme != old_parts.scheme or endpoint.lower() != old_parts.netloc.rpartition("@")[2].lower():
+            raise ValueError("原分享链接的协议或地址与节点不一致")
+        return left
+
+    old_auth, sep, endpoint = old_parts.netloc.rpartition("@")
+    if not sep or unquote(old_auth) != unquote(userinfo()):
+        raise ValueError("原分享链接与客户端凭据不一致，未修改")
+    record[field] = out[field] = new
+    updated_link = old_parts._replace(netloc=userinfo() + "@" + endpoint).geturl()
+    # A failure while writing affects only the caller's disposable staged copy.
+    for path, payload in ((server_file, server), (client_file, client)):
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    link_file.write_text(updated_link + "\n", encoding="utf-8")
+
+
+apply_auth = materialize_auth
+MONEY066_EMBEDDED_MODULE_8
+cat >"$STAGE/config_change.py" <<'MONEY066_EMBEDDED_MODULE_9'
+"""Transactional edits of money066-managed nodes. No destructive in-place rendering."""
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import sys
+import tempfile
+import time
+
+from auth_fields import materialize_auth
+
+
+def _state(m, units):
+    return {u: tuple(m.cmd("systemctl", "is-" + kind, "--quiet", u, check=False) == 0
+                     for kind in ("active", "enabled")) for u in units}
+
+
+def _stop(m, units, state):
+    for u in reversed(units):
+        if state[u][0]:
+            m.cmd("systemctl", "stop", u)
+
+
+def _assert_state(m, units, desired):
+    if any(v[0] for v in desired.values()):
+        time.sleep(1)
+    if _state(m, units) != desired:
+        raise RuntimeError("服务没有达到预期的运行或开机启动状态")
+
+
+def _restore(m, units, desired):
+    """Best effort across all units even if one individual operation fails."""
+    errors = []
+    def op(*args):
+        try:
+            if m.cmd("systemctl", *args, check=False):
+                errors.append(args[-1])
+        except Exception:
+            errors.append(args[-1])
+    now = _state(m, units)
+    for u in reversed(units):
+        if now[u][0] and not desired[u][0]:
+            op("stop", u)
+    for u in units:
+        if now[u][1] != desired[u][1]:
+            op("enable" if desired[u][1] else "disable", u)
+        if desired[u][0]:
+            op("start", u)  # idempotent; also restores a previously auto-restarting service
+    _assert_state(m, units, desired)
+    if errors:
+        raise RuntimeError("恢复服务时发生错误：" + ", ".join(dict.fromkeys(errors)))
+
+
+def _undo_started(m, started, enabled):
+    ok = True
+    for action, units in (("stop", reversed(started)), ("disable", reversed(enabled))):
+        for u in units:
+            try:
+                if m.cmd("systemctl", action, u, check=False): ok = False
+            except Exception:
+                ok = False
+    return ok
+
+
+def _remove(path):
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        print("变更结束；清理暂存失败，请检查 " + str(path) + "：" + str(e), file=sys.stderr)
+
+
+def _exchange(a, b):
+    """Linux atomic exchange; if unsupported, leave both directories untouched."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise RuntimeError("系统缺少 renameat2；原节点未被替换")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(a), -100, os.fsencode(b), 2) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, "原子交换配置目录失败：" + os.strerror(code))
+
+
+def _validate(m, d, node):
+    if d.is_symlink() or not d.is_dir() or (d / "node.json").is_symlink():
+        raise ValueError("节点目录或元数据异常")
+    doc = m.meta(d)
+    if (doc.get("proto") not in m.CHOICES or type(doc.get("port")) is not int or
+            node != "{}-{}".format(doc["proto"], doc["port"]) or
+            doc.get("client") != ("client.yaml" if doc["proto"] == "socks5-tls" else "client.json")):
+        raise ValueError("节点元数据与节点 ID 不一致")
+    return doc
+
+
+def _check(m, d, doc):
+    m.cmd(m.CORE, "check", "-c", d / "server.json")
+    if doc["client"] == "client.json":
+        m.cmd(m.CORE, "check", "-c", d / "client.json")
+    else:
+        parsed = json.loads((d / doc["client"]).read_text(encoding="utf-8"))
+        proxy = parsed["proxies"][0]
+        if not (proxy.get("type") == "socks5" and proxy.get("tls") and
+                proxy.get("username") and proxy.get("password") and
+                proxy.get("port") == doc["port"] and (d / "stunnel.conf").is_file()):
+            raise ValueError("SOCKS5-TLS 客户端与节点配置不匹配")
+    m.read_share(d, doc["proto"])
+
+
+def _copy_current(old, candidate):
+    oldstat = old.stat()
+    candidate.mkdir(mode=0o700)
+    for src in old.iterdir():
+        st = src.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("节点含有非普通文件或硬链接，原配置未动：" + src.name)
+        # Do not hand out an archive of revoked credentials after a successful edit.
+        if src.name == "client-export.tar.gz":
+            continue
+        dst = candidate / src.name
+        shutil.copy2(src, dst)
+        os.chown(dst, st.st_uid, st.st_gid)
+    os.chown(candidate, oldstat.st_uid, oldstat.st_gid)
+    candidate.chmod(stat.S_IMODE(oldstat.st_mode))
+
+
+def change_auth(m, node, field, value):
+    """Stage and check complete edited data; exchange directory, then activate services."""
+    with m.lock():
+        old = m.location(node)
+        doc = _validate(m, old, node)
+        units = m.units(node)
+        tmp = Path(tempfile.mkdtemp(prefix=".auth-change-", dir=str(m.NODES)))
+        candidate = tmp / "previous-or-staged"
+        dirty = swapped = keep = False
+        try:
+            _copy_current(old, candidate)
+            materialize_auth(candidate, doc, field, value)
+            # Editors may implement file replacement: re-assert root/reader policy.
+            for key in ("server.json", doc["client"], "share.txt"):
+                f, src = candidate / key, old / key
+                attr = src.stat()
+                os.chown(f, attr.st_uid, attr.st_gid)
+                f.chmod(0o640 if key == "server.json" else 0o600)
+            _check(m, candidate, doc)
+            current = _state(m, units)
+            dirty = True
+            _stop(m, units, current)
+            _exchange(old, candidate); swapped = True
+            for u in units:
+                if current[u][0]: m.cmd("systemctl", "start", u)
+            _assert_state(m, units, current)
+        except BaseException as cause:
+            if dirty:
+                try:
+                    if swapped:
+                        # Stop even a process in an auto-restart interval.  Once disks
+                        # are restored we explicitly re-start the original services.
+                        if not _undo_started(m, [u for u in units if current[u][0]], []):
+                            raise RuntimeError("新配置的服务未完全停止")
+                        _exchange(old, candidate)
+                    _restore(m, units, current)
+                except BaseException as recovery:
+                    keep = True
+                    raise RuntimeError("凭据变更未成功自动恢复，已保留两个可用配置目录供检查：" +
+                                       str(old) + "、" + str(candidate) + "；" + str(recovery)) from cause
+            raise
+        finally:
+            if not keep: _remove(tmp)
+    return node
+
+
+def _aux_port(m, current, port):
+    if not Path("/usr/bin/stunnel4").is_file():
+        m.cmd("apt-get", "update", "-qq")
+        m.cmd("apt-get", "install", "-y", "--no-install-recommends", "stunnel4")
+    used = {n for doc in current for n in (doc.get("backport"), doc["port"])} | {port}
+    for _ in range(80):
+        p = 20000 + secrets.randbelow(30000)
+        if p in used: continue
+        try: m.available("127.0.0.1", p, "tcp")
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE: raise
+            continue
+        return p
+    raise ValueError("没有空闲的 TLS 前端内部端口")
+
+
+def change_protocol(m, node, newproto, reality_name=None):
+    """Replace a managed node without giving up its original public port/host."""
+    with m.lock():
+        old = m.location(node)
+        original = _validate(m, old, node)
+        previous, host, port = original["proto"], original["host"], original["port"]
+        if newproto not in m.CHOICES: raise ValueError("未知的目标协议")
+        if newproto == previous: return node
+        m.checked_managed_files(old)
+        new = newproto + "-" + str(port)
+        dest = m.location(new, False)
+        if dest.exists(): raise ValueError("同名目标节点已存在，原配置未动")
+        before, after = m.units(node), m.units(new)
+        old_state = _state(m, before)
+        if any(a or e for a,e in _state(m, after).values()):
+            raise ValueError("目标服务已运行或启用，原配置未动")
+        net = m.CHOICES[newproto][1]
+        allnodes = [m.meta(d) for d in m.nodes()]
+        for doc in allnodes:
+            if (doc["proto"],doc["port"]) == (previous,port):continue
+            if ((doc["port"] == port and set(net.split("+")).intersection(m.CHOICES[doc["proto"]][1].split("+"))) or
+                    ("tcp" in net and doc.get("backport") == port)):
+                raise ValueError("原端口在目标传输协议上已分配给另一节点")
+        bind = "::" if ":" in host else "0.0.0.0"
+        htarget = None
+        if newproto in m.REALITY_PROFILES:
+            htarget = m.validate_host(reality_name or os.environ.get("MONEY066_REALITY_NAME") or "www.cloudflare.com")
+            if ":" in htarget or re.fullmatch(r"[0-9.]+",htarget) or "." not in htarget:
+                raise ValueError("REALITY 握手目标需要域名")
+        back = _aux_port(m, allnodes, port) if newproto == "socks5-tls" else 0
+        # A wrapper node has two services: the last one is its public endpoint.
+        desired = {u:old_state[before[-1]] for u in after}
+        old_touched = keep = committed = False
+        enabled, started = [], []
+        tmp = Path(tempfile.mkdtemp(prefix=".protocol-change-", dir=str(m.NODES)))
+        dest_created = False
+        try:
+            dest.mkdir(mode=0o700); dest_created = True
+            result = m.render(dest,newproto,host,port,bind,back,htarget,m.CORE)
+            doc = dict(proto=newproto,host=host,port=port,backport=back,client=result["client"])
+            gid = old.stat().st_gid
+            for n in ("server.json","server.key","server.pem","stunnel.conf"):
+                f=dest/n
+                if f.is_file():os.chown(f,0,gid); f.chmod(0o640)
+            os.chown(dest,0,gid); dest.chmod(0o750)
+            _check(m,dest,doc)
+            old_touched = True
+            _stop(m,before,old_state)
+            # A live-service start performs the authoritative bind; if the target
+            # will stay stopped, still verify that its port could be acquired.
+            if not any(state[0] for state in desired.values()):
+                m.available(bind,port,net)
+            for u in after:
+                if desired[u][1]: enabled.append(u); m.cmd("systemctl","enable",u)
+                if desired[u][0]: started.append(u); m.cmd("systemctl","start",u)
+            _assert_state(m,after,desired)
+            for u in reversed(before):
+                if old_state[u][1]: m.cmd("systemctl","disable",u)
+            _assert_state(m,before,{u:(False,False) for u in before})
+            path = dest / "node.json"
+            with path.open("x", encoding="utf-8") as out:
+                out.write(json.dumps(doc,ensure_ascii=False)+"\n")
+            path.chmod(0o600)
+            old.rename(tmp / "previous")
+            committed = True
+        except BaseException as cause:
+            if old_touched:
+                clear = _undo_started(m, started, enabled)
+                try:
+                    if not old.exists() and (tmp / "previous").is_dir():
+                        (tmp / "previous").rename(old)
+                    _restore(m, before, old_state)
+                    if not clear: raise RuntimeError("新服务未完全撤销")
+                except BaseException as recovery:
+                    keep = True
+                    raise RuntimeError("协议切换未成功自动恢复，已保留两份配置供检查：" +
+                                       str(old) + "、" + str(dest) + "；" + str(recovery)) from cause
+            raise
+        finally:
+            if not keep:
+                if dest_created and not committed: _remove(dest)
+                _remove(tmp)
+    return new
+MONEY066_EMBEDDED_MODULE_9
 
 }
 stage_modules
@@ -1884,7 +2601,7 @@ chmod 0755 "$APP"
 install -d -m 0750 -o root -g "$GROUP" "$ETC" "$ETC/nodes"
 [[ -d /usr/local/bin ]] || install -d -m 0755 /usr/local/bin
 first_bbr=0; [[ -f $APP/bbr.py ]] || first_bbr=1
-for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py terminal_ui.py maintenance.py; do
+for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py terminal_ui.py maintenance.py auth_fields.py config_change.py; do
     if [[ -L $APP/$n || ( -e $APP/$n && ! -f $APP/$n ) ]]; then
         die "目标不是普通文件：$APP/$n"
     fi
@@ -1951,7 +2668,7 @@ optional_wrapper() {
     fi
     return 0
 }
-for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py terminal_ui.py maintenance.py; do
+for n in bootstrap.py profiles.py shares.py render.py manage.py bbr.py terminal_ui.py maintenance.py auth_fields.py config_change.py; do
     atomic_install "$STAGE/$n" "$APP/$n" 0644
 done
 cat >"$STAGE/wrapper" <<'WRAPPER'
@@ -2027,6 +2744,7 @@ atomic_install "$STAGE/tls.unit" "$UNITS/money066-tls@.service" 0644
 stamp "加载 systemd 服务配置..."
 systemctl daemon-reload
 if (( first_bbr && ! no_bbr )); then
+    stamp "首次安装：开启并验证系统 TCP BBR..."
     /usr/bin/python3 -I "$APP/bbr.py" auto || printf '%s\n' '@Money_066: 自动设置 BBR 未成功；继续安装。' >&2
 fi
 flock -u 9
