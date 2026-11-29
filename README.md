@@ -1,13 +1,13 @@
 # @Money_066 · sing-box 节点管理器
 
-一个文件完成安装。第一次进入菜单就能选择协议，不预先创建任何默认节点。以后运行 `@Money_066` 可以追加或移除节点。每个节点使用独立凭据和 systemd 实例，分享链接的备注统一为 **@Money_066**。
+一个文件完成安装。第一次进入菜单就能选择协议，不预先创建任何默认节点。以后再运行下面同一条命令即可打开菜单，追加或移除节点。每个节点使用独立凭据和 systemd 实例，分享链接的备注统一为 **@Money_066**。
 
-## 快速安装
+## 常用命令：安装或打开管理菜单
 
 在 **Debian / Ubuntu 的 root Bash 终端**运行；需要 systemd、AMD64 或 ARM64、Python ≥ 3.8。服务器需要能访问 GitHub。
 
 ```bash
-bash <(wget -qO- https://raw.githubusercontent.com/china-Esc/money066/main/install.sh)
+bash <(wget -qO- -o- https\://github.com/china-Esc/money066/raw/main/install.sh)
 ```
 
 如需先审阅脚本再执行：
@@ -43,7 +43,7 @@ bash money066-install.sh
 @Money_066 bbr off        # 恢复本工具修改前的值
 ```
 
-## 常用管理命令
+## 可选：已安装后的本地快捷命令
 
 ```bash
 @Money_066                # 交互菜单
